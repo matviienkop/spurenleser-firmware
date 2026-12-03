@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+mkdir -p build
+cc -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -g \
+  -fsanitize=address,undefined -I../main ../main/tracker.c core_test.c -lcrypto -o build/core_test
+ASAN_OPTIONS=detect_leaks=0 ./build/core_test
+cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=address,undefined -I../main \
+  ../main/sms_pdu.c pdu_test.c -o build/pdu_test
+ASAN_OPTIONS=detect_leaks=0 ./build/pdu_test
+cc -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -g -fsanitize=address,undefined \
+  -Ifakes -I../main ../main/tracker.c ../main/runtime.c runtime_test.c -lcrypto -o build/runtime_test
+ASAN_OPTIONS=detect_leaks=0 ./build/runtime_test
+cc -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -g -fsanitize=address,undefined \
+  -DTRACKER_LOG_TEST -Ifakes -I../main ../main/modem.c ../main/sms_pdu.c modem_test.c -lm -o build/modem_test
+ASAN_OPTIONS=detect_leaks=0 ./build/modem_test
+cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=address,undefined -I../main \
+  ../main/flash_ring.c flash_ring_test.c -o build/flash_ring_test
+ASAN_OPTIONS=detect_leaks=0 ./build/flash_ring_test
+cc -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -g -fsanitize=address,undefined \
+  -Dfsync=test_fsync -Dfopen=test_fopen -Ijournal_fakes -Ifakes -I../main \
+  ../main/journal.c ../main/flash_ring.c journal_test.c -o build/journal_test
+for scenario in sd flash failover none; do
+  ASAN_OPTIONS=detect_leaks=0 ./build/journal_test "$scenario"
+done
+cc -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -g -fsanitize=address,undefined \
+  -Iqueue_fakes -Ifakes -I../main -I../managed_components/espressif__cjson/cJSON \
+  upload_queue_test.c ../main/flash_ring.c ../managed_components/espressif__cjson/cJSON/cJSON.c -lm -o build/upload_queue_test
+ASAN_OPTIONS=detect_leaks=0 ./build/upload_queue_test
