@@ -1,4 +1,5 @@
 #include "uploader.h"
+#include "ota.h"
 #include "runtime.h"
 #include "upload_queue.h"
 #include "cellular.h"
@@ -115,6 +116,9 @@ void uploader_run(const tracker_config_t *config)
         ESP_LOGI("upload","Server acknowledged %u events",batch->count);
         if(esp_timer_get_time()>=deadline || !upload_queue_read(config->server,batch))break;
     }
+    bool external_power;int battery_percent;
+    runtime_power(&external_power,&battery_percent);
+    ota_check(config->server,authorization,external_power,battery_percent);
     memset(token,0,sizeof(token));memset(authorization,0,sizeof(authorization));
     cellular_disconnect();free(batch);free(reply);
 }

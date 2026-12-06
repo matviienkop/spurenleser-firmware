@@ -27,3 +27,16 @@ cc -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -g -fsanitize=addres
   -Iqueue_fakes -Ifakes -I../main -I../managed_components/espressif__cjson/cJSON \
   upload_queue_test.c ../main/flash_ring.c ../managed_components/espressif__cjson/cJSON/cJSON.c -lm -o build/upload_queue_test
 ASAN_OPTIONS=detect_leaks=0 ./build/upload_queue_test
+
+cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=address,undefined -I../main \
+  ../main/power_policy.c power_policy_test.c -o build/power_policy_test
+ASAN_OPTIONS=detect_leaks=0 ./build/power_policy_test
+
+cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=address,undefined -I../main \
+  -I../managed_components/espressif__cjson/cJSON ota_policy_test.c \
+  ../managed_components/espressif__cjson/cJSON/cJSON.c -lm -o build/ota_policy_test
+ASAN_OPTIONS=detect_leaks=0 ./build/ota_policy_test
+
+cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=address,undefined -I../main \
+  ../main/motion_policy.c motion_policy_test.c -lm -o build/motion_policy_test
+ASAN_OPTIONS=detect_leaks=0 ./build/motion_policy_test

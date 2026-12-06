@@ -92,5 +92,10 @@ bool journal_append(const char *source, const char *type, const char *utc, const
 }
 
 
+void journal_close(void)
+{
+    if(journal){fflush(journal);fsync(fileno(journal));fclose(journal);journal=NULL;}
+}
+
 bool journal_flash_after(uint64_t after,ring_position_fn visit,void *context)
 { return use_flash() && flash_ring_visit_after(&ring,after,visit,context); }

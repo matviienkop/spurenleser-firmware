@@ -134,8 +134,10 @@ static void set_batch(tracker_t *t,tracker_origin_t o,char **args,unsigned n,cha
             if(valid) {if(field==2) next.bluetooth=!strcasecmp(value,"ON");else next.roaming=!strcasecmp(value,"ON");}
             break;
         case 3: valid=parse_key(value,next.ble_key);break;
-        case 4: valid=number(value,&next.record_seconds);break;
-        case 5: valid=number(value,&next.send_seconds);break;
+        case 4: if(t->automatic_power){set_error(o,reply,cap,"AUTOMATIC_POWER_POLICY",names[field]);return;}
+            valid=number(value,&next.record_seconds);break;
+        case 5: if(t->automatic_power){set_error(o,reply,cap,"AUTOMATIC_POWER_POLICY",names[field]);return;}
+            valid=number(value,&next.send_seconds);break;
         case 6: valid=strlen(value)<sizeof(next.apn);if(valid) strcpy(next.apn,value);break;
         case 7: case 8:
             valid=strlen(value)<sizeof(next.apn_user);
@@ -256,15 +258,23 @@ void tracker_command(tracker_t *t, tracker_origin_t o, uint64_t now,
                 "GPS: %llu с назад\nhttps://maps.google.com/?q=%.6f,%.6f",
                 (unsigned long long)(now>=t->fix_at?now-t->fix_at:0),t->latitude,t->longitude);
             else snprintf(position,sizeof(position),"GPS: координат пока нет");
-            snprintf(reply,cap,"Трекер работает\nSIM: %s\nСеть: %s\nBluetooth: %s\nЗапись: %s\nВладелец: %s\n%s",
+            char battery[96]="";
+            if(t->automatic_power) {
+                if(t->external_power)snprintf(battery,sizeof(battery),"\nПитание: внешнее");
+                else if(t->battery_percent>=0)snprintf(battery,sizeof(battery),"\nБатарея: %d мВ, ~%d%%",t->battery_mv,t->battery_percent);
+                else snprintf(battery,sizeof(battery),"\nБатарея: нет замера");
+            }
+            snprintf(reply,cap,"Трекер работает\nSIM: %s\nСеть: %s\nBluetooth: %s\nЗапись: %s\nВладелец: %s\n%s%s",
                 t->sim_ready?"готова":"не готова",t->registered?"подключена":"нет регистрации",
                 t->config.bluetooth?"вкл":"выкл",t->sd_ready?"microSD":t->flash_ready?"встроенная память":"недоступна",
-                setup?"не задан":"задан",position);
+                setup?"не задан":"задан",position,battery);
             return;
         }
         snprintf(reply, cap, "OK setup=%u rev=%lu bt=%u sim=%u sms=%u net=%u sd=%u flash=%u fix=%u",
                  setup, (unsigned long)t->config.revision, t->config.bluetooth,
                  t->sim_ready, t->sms_ready, t->registered, t->sd_ready, t->flash_ready, t->fix_valid);
+        if(t->automatic_power)snprintf(reply+strlen(reply),cap>strlen(reply)?cap-strlen(reply):0,
+            " battery_mv=%d battery_percent=%d cycle=%u power=auto external_power=%u",t->battery_mv,t->battery_percent,t->cycle_seconds,t->external_power);
         return;
     }
     if (!strcasecmp(args[0], "LOGOUT") && n == 1) {
@@ -291,9 +301,11 @@ void tracker_command(tracker_t *t, tracker_origin_t o, uint64_t now,
     }
     if (!strcasecmp(args[0], "GET") && n == 2 && !strcasecmp(args[1], "CONFIG")) {
         snprintf(reply, cap, "OK rev=%lu record=%lu send=%lu bt=%u roaming=%u owner_set=%u pin_set=%u",
-                 (unsigned long)t->config.revision, (unsigned long)t->config.record_seconds,
-                 (unsigned long)t->config.send_seconds, t->config.bluetooth, t->config.roaming,
+                 (unsigned long)t->config.revision, (unsigned long)(t->automatic_power?t->cycle_seconds:t->config.record_seconds),
+                 (unsigned long)(t->automatic_power?t->send_cycle_seconds:t->config.send_seconds), t->config.bluetooth, t->config.roaming,
                  !!t->config.phones[0][0], !!t->config.phones[0][0]);
+        if(t->automatic_power)snprintf(reply+strlen(reply),cap>strlen(reply)?cap-strlen(reply):0,
+            " power=auto battery_mv=%d battery_percent=%d cycle=%u external_power=%u",t->battery_mv,t->battery_percent,t->cycle_seconds,t->external_power);
         return;
     }
     if (!admin) { snprintf(reply, cap, "ERR FORBIDDEN"); return; }

@@ -20,7 +20,7 @@ static unsigned failures;
 static char nonce[33];
 static char device_id[13], sim_number[17];
 static uint8_t claim_key[32];
-static bool provisioned;
+static bool provisioned,quiesced;
 static void hex(const uint8_t *bytes,size_t n,char *out)
 {
     for(size_t i=0;i<n;i++) snprintf(out+i*2,3,"%02x",bytes[i]);
@@ -38,6 +38,22 @@ void runtime_init(void)
         provisioned=nvs_get_blob(credentials,"claim_key",claim_key,&size)==ESP_OK && size==sizeof(claim_key);
         nvs_close(credentials);
     }
+}
+void runtime_quiesce(void)
+{
+    xSemaphoreTake(lock,portMAX_DELAY);quiesced=true;xSemaphoreGive(lock);
+}
+void runtime_power(bool *external_power,int *battery_percent)
+{
+    xSemaphoreTake(lock,portMAX_DELAY);
+    *external_power=tracker.external_power;*battery_percent=tracker.battery_percent;
+    xSemaphoreGive(lock);
+}
+void runtime_battery(int mv,int percent,unsigned seconds,unsigned send_seconds,bool external_power)
+{
+    xSemaphoreTake(lock,portMAX_DELAY);
+    tracker.external_power=external_power;tracker.automatic_power=true;tracker.battery_mv=mv;tracker.battery_percent=percent;tracker.cycle_seconds=seconds;tracker.send_cycle_seconds=send_seconds;
+    xSemaphoreGive(lock);
 }
 tracker_config_t runtime_config(void)
 {
@@ -96,6 +112,7 @@ void runtime_ble(uint32_t session,const char *command,char *reply,unsigned capac
     xSemaphoreTake(lock,portMAX_DELAY);
     uint64_t now=esp_timer_get_time()/1000000;
     reply[0]=0;
+    if(quiesced) {snprintf(reply,capacity,"ERR SLEEPING");goto end;}
     if(!tracker.config.bluetooth) {snprintf(reply,capacity,"ERR BLE_OFF");goto end;}
     if(session!=ble_session) {ble_session=session;ble_until=0;ble_sequence=0;nonce[0]=0;}
     if(!strcmp(command,"CHALLENGE")) {
@@ -169,5 +186,30 @@ void runtime_server(const char *command,char *reply,unsigned capacity)
         tracker_command(&tracker,(tracker_origin_t){CHANNEL_SERVER,NULL,true},esp_timer_get_time()/1000000,command,reply,capacity);
         if(!strncmp(command,"SET ",4) && !strncmp(reply,"OK SAVED",8))server_snapshot(reply,capacity);
     }
+    xSemaphoreGive(lock);
+}
+
+static uint64_t after_sleep(uint64_t deadline,uint64_t wake)
+{return deadline>wake?deadline-wake:0;}
+void runtime_save_sleep(runtime_sleep_state_t *state,unsigned sleep_seconds)
+{
+    xSemaphoreTake(lock,portMAX_DELAY);
+    uint64_t wake=esp_timer_get_time()/1000000+sleep_seconds;
+    memcpy(state->guests,tracker.guests,sizeof(state->guests));
+    for(unsigned i=0;i<TRACKER_GUESTS;i++) {
+        state->guests[i].expires=after_sleep(state->guests[i].expires,wake);
+        state->guests[i].blocked_until=after_sleep(state->guests[i].blocked_until,wake);
+        state->guests[i].prompt_after=after_sleep(state->guests[i].prompt_after,wake);
+    }
+    state->auth_window=after_sleep(tracker.auth_window,wake);state->auth_attempts=tracker.auth_attempts;
+    state->block_until=after_sleep(block_until,wake);state->failures=failures;
+    xSemaphoreGive(lock);
+}
+void runtime_resume_sleep(const runtime_sleep_state_t *state)
+{
+    xSemaphoreTake(lock,portMAX_DELAY);
+    memcpy(tracker.guests,state->guests,sizeof(tracker.guests));
+    tracker.auth_window=state->auth_window;tracker.auth_attempts=state->auth_attempts;
+    block_until=state->block_until;failures=state->failures;
     xSemaphoreGive(lock);
 }

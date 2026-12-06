@@ -72,5 +72,25 @@ int main(void)
     runtime_server("SET BLE_KEY 001122",reply,sizeof(reply));assert(strstr(reply,"ERR UNSUPPORTED"));
     uint32_t revision=saved.revision;runtime_server("SET RECORD_INTERVAL 35 SEND_INTERVAL 0",reply,sizeof(reply));assert(strstr(reply,"ERR") && saved.revision==revision && saved.record_seconds==30);
     runtime_server("STATUS",reply,sizeof(reply));assert(strstr(reply,"OK setup=0"));
+    runtime_battery(3800,50,300,300,false);
+    runtime_server("GET SETTINGS",reply,sizeof(reply));assert(strstr(reply,"power=auto") && strstr(reply,"record=300 send=300") && strstr(reply,"battery_percent=50"));
+    runtime_server("SET RECORD_INTERVAL 15",reply,sizeof(reply));assert(strstr(reply,"ERR") && saved.revision==revision);
+    runtime_server("SET BT OFF SEND_INTERVAL 15",reply,sizeof(reply));assert(strstr(reply,"ERR") && saved.revision==revision);
+    runtime_sms("+12025550123","SET SEND_INTERVAL 15",reply,sizeof(reply));assert(strstr(reply,"Ничего не изменено") && saved.revision==revision);
+    request(saved.ble_key,nonce,3,"SET RECORD_INTERVAL 15",wire);runtime_ble(3,wire,reply,sizeof(reply));assert(strstr(reply,"ERR") && saved.revision==revision);
+    runtime_sms("+12025550123","STATUS",reply,sizeof(reply));assert(strstr(reply,"3800") && strstr(reply,"50%"));
+    runtime_battery(3800,50,30,120,false);runtime_server("GET SETTINGS",reply,sizeof(reply));assert(strstr(reply,"record=30 send=120"));
+    runtime_battery(284,-1,120,120,true);
+    runtime_server("GET SETTINGS",reply,sizeof(reply));
+    assert(strstr(reply,"record=120 send=120") && strstr(reply,"external_power=1"));
+    runtime_battery(3790,48,900,900,false);runtime_server("GET SETTINGS",reply,sizeof(reply));assert(strstr(reply,"record=900 send=900"));
+    runtime_sleep_state_t retained;
+    runtime_sms("+12025550124","AUTH 87654321",reply,sizeof(reply));assert(strstr(reply,"OK AUTH"));
+    for(unsigned i=0;i<5;i++)runtime_sms("+12025550125","AUTH 000000",reply,sizeof(reply));
+    runtime_save_sleep(&retained,300);clock_us=0;runtime_resume_sleep(&retained);
+    runtime_sms("+12025550124","STATUS",reply,sizeof(reply));assert(strstr(reply,"Трекер работает"));
+    runtime_sms("+12025550125","AUTH 87654321",reply,sizeof(reply));assert(!reply[0]);
+    clock_us=1501LL*1000000;runtime_sms("+12025550124","STATUS",reply,sizeof(reply));assert(strstr(reply,"AUTH required"));
+    runtime_quiesce();runtime_ble(3,"CHALLENGE",reply,sizeof(reply));assert(strstr(reply,"SLEEPING"));
     puts("PASS: BLE signature, tamper/replay/expiry/reconnect, guest isolation, key rotation");
 }

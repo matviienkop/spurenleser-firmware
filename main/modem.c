@@ -27,6 +27,10 @@ static bool line_overflow;
 static int transaction_result;
 static bool saw_prompt;
 static bool awaiting_terminal;
+static bool powered_down;
+static uint64_t budget_until;
+static unsigned sent;
+static int delete_pending=-1;
 
 static bool sms_public_text(const char *text)
 {
@@ -46,7 +50,8 @@ static bool sms_known_command(const char *text)
 static void received_line(void)
 {
     line[line_used] = 0;
-    if (!strcmp(line, "OK") || !strncmp(line,"CONNECT",7)) transaction_result = 1;
+    if (!strcmp(line,"NORMAL POWER DOWN")) {powered_down=true;transaction_result=1;}
+    else if (!strcmp(line, "OK") || !strncmp(line,"CONNECT",7)) transaction_result = 1;
     else if (!strcmp(line,"NO CARRIER")) transaction_result = -1;
     else if (!strcmp(line, "ERROR") || !strncmp(line, "+CME ERROR:", 11) || !strncmp(line, "+CMS ERROR:", 11)) {transaction_result = -1; ESP_LOGW("modem","AT error: %s",line);}
     else if (!strncmp(line, "+CMGL:", 6)) {
@@ -151,9 +156,6 @@ void modem_state(bool *sim,bool *sms,bool *registered)
 
 void modem_sms_poll(sms_command_fn handler)
 {
-    static uint64_t budget_until;
-    static unsigned sent;
-    static int delete_pending=-1;
     static uint64_t next_state_log;
     char cmd[40];
     if(delete_pending>=0) {
@@ -262,7 +264,11 @@ esp_err_t modem_start(void)
     if ((err = uart_param_config(UART_NUM_1, &config)) != ESP_OK) return err;
     if ((err = uart_set_pin(UART_NUM_1, 27, 26, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE)) != ESP_OK) return err;
     gpio_set_direction(GPIO_NUM_25, GPIO_MODE_OUTPUT);
+    // The modem can remain in PPP after an ESP32 reset; AT&D2 makes DTR terminate it.
+    gpio_set_level(GPIO_NUM_25, 1);
+    vTaskDelay(pdMS_TO_TICKS(1100));
     gpio_set_level(GPIO_NUM_25, 0);
+    vTaskDelay(pdMS_TO_TICKS(300));
     if (!probe_modem()) {
         ESP_LOGI("modem","No AT response; applying PWRKEY pulse");
         gpio_set_level(GPIO_NUM_4, 0);
@@ -280,6 +286,18 @@ esp_err_t modem_start(void)
     at("AT+CGPIO=0,48,1,1");
     at("AT+CGNSPWR=1");
     return ESP_OK;
+}
+
+bool modem_power_off(void)
+{
+    powered_down=false;
+    at("AT+CGNSPWR=0");
+    at("AT+CGPIO=0,48,1,0");
+    at_timeout("AT+CPOWD=1",15000);
+    int64_t deadline=esp_timer_get_time()+5000000;
+    while(!powered_down && esp_timer_get_time()<deadline)receive(50);
+    ready_sim=false;ready_sms=false;network=false;
+    return powered_down;
 }
 
 static bool decimal(const char *text, double *out)
@@ -301,9 +319,10 @@ bool modem_read_fix(tracker_fix_t *fix)
     size_t length = strlen(fields[2]);
     if (length != 18 || fields[2][14] != '.') return false;
     for (size_t i = 0; i < length; ++i) if (i != 14 && !isdigit((unsigned char)fields[2][i])) return false;
-    tracker_fix_t next = {0};
+    tracker_fix_t next = {.hdop=-1};
     if (!decimal(fields[3], &next.latitude) || !decimal(fields[4], &next.longitude) ||
         !decimal(fields[6], &next.speed_kmh) || fabs(next.latitude) > 90 || fabs(next.longitude) > 180 || next.speed_kmh < 0) return false;
+    if(count>10 && fields[10][0] && (!decimal(fields[10],&next.hdop) || next.hdop<0 || next.hdop>99.9))return false;
     strcpy(next.utc, fields[2]);
     *fix = next;
     return true;
@@ -335,3 +354,12 @@ void modem_data_end(void)
     ESP_LOGI("cellular","Returned to modem commands");
 }
 #endif
+
+void modem_save_sleep(modem_sleep_state_t *state,unsigned sleep_seconds)
+{
+    uint64_t wake=esp_timer_get_time()/1000000+sleep_seconds;
+    state->budget_until=budget_until>wake?budget_until-wake:0;
+    state->sent=sent;state->delete_pending=delete_pending;
+}
+void modem_resume_sleep(const modem_sleep_state_t *state)
+{budget_until=state->budget_until;sent=state->sent;delete_pending=state->delete_pending;}

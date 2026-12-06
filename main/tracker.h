@@ -47,6 +47,10 @@ typedef struct {
     tracker_guest_t guests[TRACKER_GUESTS];
     uint64_t auth_window;
     unsigned auth_attempts;
+    bool automatic_power;
+    bool external_power;
+    int battery_mv, battery_percent;
+    unsigned cycle_seconds, send_cycle_seconds;
     bool fix_valid;
     bool sd_ready;
     bool flash_ready;

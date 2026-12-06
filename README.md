@@ -1,4 +1,6 @@
-# Spurtrak tracker firmware 0.4.1
+# Spurtrak tracker firmware 0.8.0
+
+Part of [Spurtrak](https://github.com/matviienkop/spurtrak). See the project repository for architecture, hardware and links to the other components.
 
 Standalone ESP-IDF **v6.1.1** project for LILYGO T-SIM7000G PCB 20200415, ESP32-WROVER-E, 16 MiB flash. Versions 0.2.2/0.2.3 were flashed on 2026-12-03; USB logs confirmed BLE advertising, Flash fallback, SIM READY, GSM registration and SMS initialization. A real v0.2.2 STATUS exchange was confirmed on the user's phone. Version 0.2.4 adds atomic batch settings to the readable SMS replies introduced in 0.2.3. Current host tests cover both; Russian multipart display and batch commands still need an end-to-end phone check.
 
@@ -88,7 +90,7 @@ Capacity is 3578–3584 records as sectors rotate, about 9.9 hours at one event 
 
 SD is preferred at boot and is never formatted automatically. Once SD writing fails, the current boot stays on Flash. Hot insertion/remount and migration between media are not implemented: reboot to select a newly inserted SD. Existing Flash history is retained when SD is selected; the uploader inspects both media. `STATUS` reports `sd=1 flash=0`, `sd=0 flash=1`, or both zero when unavailable. A Flash I/O failure disables that ring until reboot and is logged; it does not stop GNSS/SMS/BLE. Fault-injection tests cover torn record/header writes and interrupted sector erase, but physical brownout/card tests remain necessary.
 
-Still pending: physical SD power-loss validation, SD retention policy, SD hot insertion, battery operation, motion/parking profiles, OTA and CAN. `fsync` alone is not a FAT/card power-loss guarantee. Archive files remain untouched. SMS transmission can block GNSS polling for up to 60 seconds; location age exposes this rather than hiding it. A future asynchronous modem scheduler can improve sampling during poor network conditions.
+Still pending: physical SD power-loss validation, SD retention policy, SD hot insertion and CAN. `fsync` alone is not a FAT/card power-loss guarantee. Archive files remain untouched. SMS transmission can block GNSS polling for up to 60 seconds; location age exposes this rather than hiding it. A future asynchronous modem scheduler can improve sampling during poor network conditions.
 
 ## Build and tests
 
@@ -98,7 +100,7 @@ idf.py build
 bash tests/run.sh
 ```
 
-Run inside this directory, or use `idf.py -C tracker-firmware build`. The SDK selected by the shell must match `.idf-version`. No flash command is part of the build/test scripts.
+Run `idf.py build` from the repository root. The SDK selected by the shell must match `.idf-version`. No flash command is part of the build/test scripts.
 
 Host tests require a C compiler and OpenSSL headers. ASan/UBSan cover commissioning, persistence failure, PIN roles/expiry/reboot, GSM7/UCS2 PDU parsing, malformed messages, BLE HMAC/tamper/replay/expiry/reconnect and key rotation. Host crypto uses OpenSSL; the device uses the ESP-IDF PSA implementation. LeakSanitizer is disabled under the ptrace sandbox.
 
@@ -144,3 +146,170 @@ Use app-only flashing at `0x10000` for updates to an already commissioned 0.3.0+
 `GET SETTINGS` returns one locked snapshot of CONFIG, NETWORK and PHONES as `OK settings=1 ...`. Remote SET supports owner/PIN/trusted numbers, record/send intervals, Bluetooth/roaming, APN credentials and HTTPS server. The same validation and atomic NVS configuration save are used for BLE, SMS and server commands. A successful remote SET returns the actual resulting snapshot, not an optimistic acknowledgement. BLE_KEY and GET BLEKEY are not allowed remotely.
 
 Remote replies allow up to 1024 bytes. PIN, BLE key and APN password are never included in the settings snapshot. The single NVS command-result blob now also tracks pending acknowledgement; results are retried against their original server, including after a server-address change. Legacy 0.4.0 result blobs migrate without executing the cached command again. A definitive rejected acknowledgement (401/404/409) releases the outbox; transport/server failures retain it. Interrupted execution is still reported as uncertain rather than repeated.
+
+## Automatic power policy (0.6.0)
+
+GPIO35/ADC1 channel 7 reads the battery through the board's 100k/100k divider.
+The firmware averages 32 readings using ESP-IDF line-fitting calibration (1100 mV
+reference fallback when eFuse calibration is absent). A generic single-cell
+Li-ion voltage curve estimates charge, with 3850 mV mapped to 60%. This is not a
+fuel gauge; USB charging, load, temperature and cell characteristics affect it.
+Compare the reading with a multimeter before relying on its accuracy.
+
+In 0.6.0, estimated charge 60–100% selected a 300-second wake cycle; below 60%, it was
+900 seconds. An unavailable or implausible reading uses 900 seconds and reports
+battery_percent=-1. Each cycle samples battery before radio startup, searches
+for a GNSS fix for up to 120 seconds (blocking modem transactions can extend
+this), journals a valid position when available and a battery event regardless
+of fix, and attempts the existing HTTPS upload. No fix is fabricated. A cold
+boot without a GNSS clock still cannot validate HTTPS; events remain queued.
+
+Position and battery data carry battery_mv, battery_percent, cycle_seconds and
+power_source (external, battery or unknown).
+STATUS and GET CONFIG/GET SETTINGS expose the same estimate; SMS STATUS includes
+voltage and approximate charge. SET RECORD_INTERVAL/SEND_INTERVAL is rejected
+in the running automatic mode through SMS, BLE and server commands. Old NVS
+interval fields remain for storage compatibility but do not schedule work.
+
+Before deep sleep, BLE stops, in-flight configuration access is drained, GNSS
+and antenna are disabled, and AT+CPOWD=1 requests modem shutdown. Its confirmation
+is logged; failure is reported rather than claimed as successful power-off.
+The journal is flushed/closed, UART TX becomes high impedance, PWRKEY/DTR are
+held low, and the ESP32 timer wakes it for the next cycle. Sleep subtracts the
+elapsed work from the 300/900-second cycle; an overrun sleeps at least one second.
+Timer wake boots the application again; existing journal ACK cursors and device
+credentials persist. No erase or reprovisioning is required.
+
+Bluetooth, SMS handling and server commands are unavailable while asleep.
+A physical reset provides at least a two-minute BLE setup window when Bluetooth
+is enabled; an uncommissioned device stays awake and retains a two-minute grace
+period after owner setup. Commands wait until the next successful connection.
+Board-level current consumption and radio wake reliability require physical
+validation; ESP32 deep sleep alone does not establish whole-board standby current.
+
+Hardware observation on PCB20200415: GPIO35's divider is on VVBAT, downstream
+of the VBUS-controlled Q7 switch, not directly on the battery holder. USB power
+isolates this branch: the tested board reported 284 mV with a cell installed.
+That is an unavailable battery measurement, not an empty cell. Verify percentage
+on battery-only power. Two successful readings below 1000 mV, separated by
+100 ms, infer external USB power on this board. ADC errors and intermediate
+voltages remain unknown and use the 15-minute fallback.
+
+External power selects a 120-second measurement/upload cycle without deep sleep.
+The modem and BLE stay available between cycles. Source checks continue while
+awake; unplugging USB restores the 5/15-minute battery policy. Connecting USB
+during shutdown triggers an awake restart instead of deep sleep. Connecting USB
+after deep sleep has already started takes effect on the next timer wake or RESET;
+there is no dedicated VBUS wake pin. The inference depends on the unmodified Q7
+circuit and is not a direct power-source measurement.
+Reliable battery measurement while USB is connected needs a hardware sensing change.
+
+RTC memory retains guest access deadlines, authentication counters and SMS reply
+budget across timer sleep, subtracting time asleep. BLE session nonces are renewed.
+Cold/manual resets retain the previous reset semantics; no NVS credential migration.
+
+
+## Automatic board-specific OTA
+
+After telemetry exchange, firmware checks for updates over the existing cellular
+HTTPS connection. Updates require inferred external power or battery charge
+strictly above 70%. At 70% or below, and when power is unknown, the update waits.
+Power is checked again throughout the download. An update temporarily extends
+the measurement cycle while it downloads and reboots.
+
+This firmware identifies as board `lilygo_t_sim7000g_20200415`, chip `esp32`,
+layout `tracker_ota_v1`, ESP-IDF project `spurtrak_tsim7000g_20200415`.
+Version 0.8.0 has release number 800. Change both the CMake project version and
+`main/firmware_identity.h` for a new release. Firmware for other boards needs its
+own project identity and an explicit entry in [the backend board catalog](https://github.com/matviienkop/spurtrak-backend/blob/main/firmware/boards.json).
+Unknown boards have no fallback release.
+
+The server matches all compatibility fields. The device checks them again,
+along with the same fields embedded in the binary's custom descriptor, before
+writing. It also checks the ESP32 chip header, project/version descriptor, total
+size and SHA-256. Downloads use validated HTTPS, the configured server origin
+and the existing device token; redirects and arbitrary download URLs are rejected.
+Artifacts use HTTPS and digest verification, not secure-boot signatures.
+
+The partition layout preserves the existing NVS and journal addresses:
+
+| Partition | Offset | Size |
+| --- | --- | --- |
+| NVS | 0x9000 | 24 KiB |
+| PHY | 0xf000 | 4 KiB |
+| Factory recovery application | 0x10000 | 3 MiB |
+| Telemetry journal | 0x310000 | 2 MiB |
+| OTA selection data | 0x510000 | 8 KiB |
+| OTA slot 0 | 0x520000 | 3 MiB |
+| OTA slot 1 | 0x820000 | 3 MiB |
+
+Existing pre-OTA devices need one USB bootstrap update of the bootloader,
+partition table, factory application and new OTA selection data. Back up the
+existing flash first. Do not erase the chip or overwrite NVS/journal. After OTA
+is active, use the publisher for normal updates; flashing only the factory slot
+will not replace an application selected from an OTA slot. Do not reset OTA data
+as part of ordinary firmware updates.
+
+The updater writes the inactive slot and changes boot selection only after the
+complete image passes validation. Failed transfers leave the active image intact.
+Downloads have a ten-minute budget and retry on a later cycle. An independent
+timer restarts the existing application if an HTTP operation stalls. UART
+interrupts remain in IRAM during flash writes so PPP reception is not disabled.
+The log reports each 64 KiB successfully written and explicit abort reasons. Bootloader rollback
+is enabled. A new application must initialize storage and the modem, then confirm
+itself within 180 seconds. A failed boot falls back to the prior application;
+the failed release is remembered and is not automatically offered again to that
+device. Network availability is not a startup health requirement. Before a successful OTA
+restart, PPP is closed cleanly. Startup also pulses DTR to recover a modem left in
+data mode by an unexpected ESP32 reset.
+
+See [the backend firmware publishing guide](https://github.com/matviienkop/spurtrak-backend/blob/main/firmware/README.md) for validated, atomic release publication.
+
+
+## Adaptive tracking (0.8.0)
+
+| Power and state | Position recording | Upload attempt | Deep sleep |
+| --- | --- | --- | --- |
+| Battery 50–100%, moving | 30 seconds | 120 seconds, queued points | No |
+| Battery 50–100%, stationary | 300 seconds | Each cycle | Between cycles |
+| Battery below 50%, or unknown power/charge | 900 seconds | Each cycle | Between cycles |
+| External power, moving | 30 seconds | 120 seconds, queued points | No |
+| External power, stationary | 120 seconds | Each cycle | No |
+
+The 50% boundary is inclusive (3800 mV on the approximate curve). Below it,
+energy saving overrides motion. The existing OTA rule remains separate:
+external power or a fresh battery estimate strictly above 70%.
+
+Each eligible wake starts a bounded GNSS observation window after the first
+fix. Movement needs two successive segments with reported speed at least
+1.5 km/h and displacement at least 8 m. Startup stationary classification needs
+three quiet fixes over at least 60 seconds within a 20 m area; after movement,
+stationary classification needs 180 seconds of quiet valid fixes. Invalid data
+and gaps over 90 seconds reset confirmation evidence. No fix is never proof of
+standing still. An inconclusive startup window or loss of valid fixes for
+120 seconds returns to periodic checks with state unknown. These initial
+thresholds require validation on real walks.
+
+Probe fixes are temporarily buffered: they are added to the journal if movement
+is confirmed, otherwise only the initial periodic position is recorded. Confirmed
+movement keeps GNSS and the antenna powered continuously. On a confirmed stop,
+or entry into low-battery mode, queued events are sent before sleeping.
+There is no accelerometer wake configured: movement beginning during deep sleep
+is discovered at the next scheduled wake; the beginning of a trip can be absent.
+
+Position/battery events include tracking_mode (moving, stationary, unknown or
+energy_save), cycle_seconds and send_seconds. Position events also carry hdop
+(-1 when absent). HDOP above 5 and repeated GNSS timestamps are excluded.
+GET SETTINGS exposes separate effective record/send intervals, while manual
+interval changes remain disabled. No configuration migration is needed.
+
+One task still owns both GNSS AT commands and PPP on the modem UART. HTTPS,
+SMS and OTA temporarily block position polling; missed sample deadlines are
+skipped rather than filled with duplicate or invented points. Thirty seconds
+is the target cadence, not a hard guarantee under poor connectivity. GNSS
+remains powered through ordinary uploads. The CPU yields between tasks; forced
+light sleep is not enabled without validating UART/BLE wake behaviour.
+
+OTA executes synchronously before the sleep path. The device never enters deep
+sleep while an OTA operation is running, and reboots only after verification.
+Power eligibility continues to be checked by the OTA downloader itself.

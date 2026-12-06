@@ -1,0 +1,24 @@
+name: Firmware
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  firmware:
+    runs-on: ubuntu-latest
+    container: espressif/idf:v6.1.1
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Build tracker firmware
+        run: |
+          . /opt/esp/idf/export.sh
+          idf.py build
+      - name: Run host tests
+        run: |
+          bash tests/run.sh
