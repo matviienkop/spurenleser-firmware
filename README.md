@@ -1,5 +1,7 @@
 # Spurtrak tracker firmware 0.8.0
 
+[Project board](https://github.com/users/matviienkop/projects/2)
+
 Part of [Spurtrak](https://github.com/matviienkop/spurtrak). See the project repository for architecture, hardware and links to the other components.
 
 Standalone ESP-IDF **v6.1.1** project for LILYGO T-SIM7000G PCB 20200415, ESP32-WROVER-E, 16 MiB flash. Versions 0.2.2/0.2.3 were flashed on 2026-12-03; USB logs confirmed BLE advertising, Flash fallback, SIM READY, GSM registration and SMS initialization. A real v0.2.2 STATUS exchange was confirmed on the user's phone. Version 0.2.4 adds atomic batch settings to the readable SMS replies introduced in 0.2.3. Current host tests cover both; Russian multipart display and batch commands still need an end-to-end phone check.
