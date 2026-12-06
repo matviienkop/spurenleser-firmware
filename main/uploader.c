@@ -87,22 +87,26 @@ static void commands(const char *server,const char *authorization,reply_t *reply
     }
     send_result(cache,&saved,authorization,reply);nvs_close(cache);
 }
-void uploader_run(const tracker_config_t *config)
+upload_result_t uploader_run(const tracker_config_t *config)
 {
-    if(!config->phones[0][0] || !config->apn[0] || strncmp(config->server,"https://",8) || time(NULL)<1735689600)return;
+    upload_result_t report={.kind=UPLOAD_SKIPPED};
+    if(!config->phones[0][0] || !config->apn[0] || strncmp(config->server,"https://",8) || time(NULL)<1735689600)return report;
     nvs_handle_t handle;char token[128];size_t length=sizeof(token);
-    if(nvs_open("cloud",NVS_READONLY,&handle)!=ESP_OK)return;
-    esp_err_t loaded=nvs_get_str(handle,"device_token",token,&length);nvs_close(handle);if(loaded!=ESP_OK)return;
+    if(nvs_open("cloud",NVS_READONLY,&handle)!=ESP_OK)return report;
+    esp_err_t loaded=nvs_get_str(handle,"device_token",token,&length);nvs_close(handle);if(loaded!=ESP_OK)return report;
     upload_batch_t *batch=calloc(1,sizeof(*batch));reply_t *reply=calloc(1,sizeof(*reply));
-    if(!batch || !reply){free(batch);free(reply);return;}
+    if(!batch || !reply){free(batch);free(reply);return report;}
     bool has_batch=upload_queue_read(config->server,batch);
-    if(!cellular_connect(config)){atomic_store(&last_status,-1);free(batch);free(reply);return;}
+    if(!cellular_connect(config)){atomic_store(&last_status,-1);report.kind=UPLOAD_CONNECT_FAILED;free(batch);free(reply);return report;}
+    report.kind=UPLOAD_SUCCESS;
     char url[160],authorization[136];
     size_t end=strlen(config->server);while(end && config->server[end-1]=='/')end--;
     snprintf(url,sizeof(url),"%.*s/v1/telemetry",(int)end,config->server);
     snprintf(authorization,sizeof(authorization),"Bearer %s",token);
     int64_t deadline=esp_timer_get_time()+35000000;
     commands(config->server,authorization,reply);
+    runtime_settings_report_poll();
+    has_batch=upload_queue_read(config->server,batch);
     for(unsigned attempt=0;has_batch && attempt<8;attempt++) {
         memset(reply,0,sizeof(*reply));
         esp_http_client_config_t options={.url=url,.method=HTTP_METHOD_POST,.timeout_ms=25000,.crt_bundle_attach=esp_crt_bundle_attach,.event_handler=receive,.user_data=reply,.disable_auto_redirect=true,.buffer_size=2048,.buffer_size_tx=1024};
@@ -111,8 +115,10 @@ void uploader_run(const tracker_config_t *config)
         esp_http_client_set_post_field(client,batch->body,strlen(batch->body));
         esp_err_t result=esp_http_client_perform(client);int status=esp_http_client_get_status_code(client);esp_http_client_cleanup(client);
         atomic_store(&last_status,result==ESP_OK?status:-2);
-        if(result!=ESP_OK || status!=200 || reply->overflow || !acknowledged(batch,reply->data)) {ESP_LOGW("upload","Delivery not confirmed: transport=%d HTTP=%d",result,status);break;}
-        if(!upload_queue_ack(batch)){ESP_LOGW("upload","Cannot persist acknowledgement; will replay safely");break;}
+        report.http_status=result==ESP_OK?status:0;
+        if(result!=ESP_OK || status!=200 || reply->overflow || !acknowledged(batch,reply->data)) {report.kind=result!=ESP_OK?UPLOAD_TRANSPORT_FAILED:UPLOAD_HTTP_FAILED;ESP_LOGW("upload","Delivery not confirmed: transport=%d HTTP=%d",result,status);break;}
+        if(!upload_queue_ack(batch)){report.kind=UPLOAD_STORAGE_FAILED;ESP_LOGW("upload","Cannot persist acknowledgement; will replay safely");break;}
+        report.acknowledged+=batch->count;
         ESP_LOGI("upload","Server acknowledged %u events",batch->count);
         if(esp_timer_get_time()>=deadline || !upload_queue_read(config->server,batch))break;
     }
@@ -121,4 +127,5 @@ void uploader_run(const tracker_config_t *config)
     ota_check(config->server,authorization,external_power,battery_percent);
     memset(token,0,sizeof(token));memset(authorization,0,sizeof(authorization));
     cellular_disconnect();free(batch);free(reply);
+    return report;
 }

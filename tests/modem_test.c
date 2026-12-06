@@ -24,6 +24,7 @@ static bool installed,deleted,submit,fail_send;
 static const char *expected="STATUS";
 static const char *reply_override;
 static const char *gnss_override;
+static bool ignore_gnss,fail_delete;
 static unsigned baud;
 static bool data_mode=true;
 static unsigned dtr_hangups,power_pulses;
@@ -55,11 +56,13 @@ static void execute(void)
     else if(!strcmp(command,"AT+CNUM"))feed("\r\n+CNUM: \"\",\"12025550123\",145\r\nOK\r\n");
     else if(!strcmp(command,"AT+CPOWD=1"))feed("\r\nNORMAL POWER DOWN\r\n");
     else if(!strcmp(command,"AT+CREG?"))feed("\r\n+CREG: 0,1\r\nOK\r\n");
+    else if(!strcmp(command,"AT+CSQ"))feed("\r\n+CSQ: 17,0\r\nOK\r\n");
+    else if(!strcmp(command,"AT+CGNSINF") && ignore_gnss)return;
     else if(!strcmp(command,"AT+CMGL=4,1")) {
         if(!deleted){feed("\r\n+CMGL: 0,0,,27\r\n");feed(pdu);feed("\r\n+CMTI: \"SM\",1\r\n");}feed("\r\nOK\r\n");
     } else if(!strcmp(command,"AT+CMGR=0,1")) {
         feed("\r\n+CMGR: 0,,27\r\n+CMTI: \"SM\",1\r\n");feed(pdu);feed("\r\nOK\r\n");
-    } else if(!strcmp(command,"AT+CMGD=0")){deleted=true;feed("\r\nOK\r\n");}
+    } else if(!strcmp(command,"AT+CMGD=0")){if(fail_delete)feed("\r\nERROR\r\n");else {deleted=true;feed("\r\nOK\r\n");}}
     else if(!strncmp(command,"AT+CMGS=",8)){submit=true;feed("\r\n> ");}
     else if(!strcmp(command,"AT+CGNSINF"))feed(gnss_override?gnss_override:"\r\n+CMTI: \"SM\",1\r\n+CGNSINF: 1,1,20261202120000.000,52.000000,21.000000,90.0,0.0,0.0,,,,,,,,,,,,\r\nOK\r\n");
     else feed("\r\nOK\r\n");
@@ -112,7 +115,9 @@ int main(void)
     deleted=false;expected="STATUS";fail_send=true;
     pdu="00000B912120550521F30008621220210000000C005300540041005400550053";
     modem_sms_poll(handle);assert(handled==3 && sends==3);
-    assert(strstr(logs,"AT error: +CMS ERROR: 500") && strstr(logs,"TX unconfirmed"));
+    modem_diagnostics_t diagnostics;modem_diagnostics(&diagnostics);
+    assert(diagnostics.at_errors==1 && diagnostics.last_error_code==500 && diagnostics.signal_rssi==17);
+    assert(strstr(logs,"AT error code=500") && strstr(logs,"TX unconfirmed"));
     char long_reply[201];for(unsigned i=0;i<100;i++) memcpy(long_reply+i*2,"Я",2);long_reply[200]=0;
     reply_override=long_reply;deleted=false;fail_send=false;
     modem_sms_poll(handle);assert(handled==4 && sends==5);
@@ -126,6 +131,16 @@ int main(void)
     modem_sleep_state_t retained;
     modem_save_sleep(&retained,300);unsigned before=retained.sent;assert(before>0);
     now=0;modem_resume_sleep(&retained);modem_save_sleep(&retained,0);assert(retained.sent==before);
+    fail_delete=true;deleted=false;reply_override=NULL;expected="STATUS";
+    modem_sms_poll(handle);modem_save_sleep(&retained,0);assert(retained.delete_pending==0);
+    fail_delete=false;ignore_gnss=true;
+    unsigned timeouts_before=diagnostics.at_timeouts;
+    assert(!modem_read_fix(&fix));modem_diagnostics(&diagnostics);assert(diagnostics.at_timeouts>timeouts_before);
+    feed("\r\n+CGNSINF: 1,1,20261202120030.000,52.000100,21.000000,90.0,4.0,0.0,,,,,,,,,,,,\r\nOK\r\n");
+    assert(modem_recover(1));modem_save_sleep(&retained,0);assert(retained.sent==before && retained.delete_pending==0);
+    assert(modem_recover(2));modem_save_sleep(&retained,0);assert(retained.sent==before && retained.delete_pending==0);
+    assert(!modem_recover(3));
+    fail_delete=false;
     assert(modem_power_off());modem_state(&sim,&sms,&registered);assert(!sim && !sms && !registered);
-    puts("PASS: fragmented UART, interleaved URCs, SIM registration, SMS read/dispatch/delete/send, GNSS");
+    puts("PASS: fragmented UART, diagnostics, staged recovery, SMS retention, GNSS");
 }

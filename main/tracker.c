@@ -285,8 +285,10 @@ void tracker_command(tracker_t *t, tracker_origin_t o, uint64_t now,
     if (!strcasecmp(args[0], "LOC") && n == 1) {
         if(o.channel==CHANNEL_SMS) {
             if(!t->fix_valid) snprintf(reply,cap,"Координаты пока не получены. Попробуйте позже.");
-            else snprintf(reply,cap,"Последняя позиция: %llu с назад\nhttps://maps.google.com/?q=%.6f,%.6f",
-                (unsigned long long)(now>=t->fix_at?now-t->fix_at:0),t->latitude,t->longitude);
+            else if(now>=t->fix_at) snprintf(reply,cap,"Последняя позиция: широта %.6f, долгота %.6f\nВозраст: %llu с\nhttps://maps.google.com/?q=%.6f,%.6f",
+                t->latitude,t->longitude,(unsigned long long)(now-t->fix_at),t->latitude,t->longitude);
+            else snprintf(reply,cap,"Последняя позиция: широта %.6f, долгота %.6f\nВозраст: неизвестен\nhttps://maps.google.com/?q=%.6f,%.6f",
+                t->latitude,t->longitude,t->latitude,t->longitude);
             return;
         }
         if (!t->fix_valid) snprintf(reply, cap, "ERR NO_FIX");

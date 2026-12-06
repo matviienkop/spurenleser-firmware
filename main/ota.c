@@ -263,10 +263,13 @@ void ota_check(const char *server,const char *authorization,bool external_power,
     }
     manifest_t manifest={0};
     if(ok)ok=length<3071 && esp_http_client_is_complete_data_received(client) && manifest_parse(response,&manifest,partition->size,IMAGE_PREFIX,failed);
+    if(ok && !ota_signature_verify(manifest.sha256,manifest.signature)) {
+        ESP_LOGW("ota","Manifest signature rejected");ok=false;
+    }
     if(client)esp_http_client_cleanup(client);
     free(response);
     operation_stop();
-    if(!ok && client)ESP_LOGW("ota","Manifest rejected: reason=network_identity_or_deadline bytes=%lu",(unsigned long)length);
+    if(!ok && client)ESP_LOGW("ota","Manifest rejected: reason=network_signature_identity_or_deadline bytes=%lu",(unsigned long)length);
     if(ok) {
         snprintf(url,sizeof(url),"%.*s%s",(int)origin_length,server,manifest.path);
         download(url,authorization,&manifest,partition,cache);

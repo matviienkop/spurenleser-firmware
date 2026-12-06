@@ -4,6 +4,7 @@
 #include <math.h>
 #include <stdlib.h>
 #include <ctype.h>
+#include <limits.h>
 #include <strings.h>
 #include "driver/uart.h"
 #include "driver/gpio.h"
@@ -31,6 +32,9 @@ static bool powered_down;
 static uint64_t budget_until;
 static unsigned sent;
 static int delete_pending=-1;
+static unsigned at_timeouts, at_errors;
+static int last_error_code, signal_rssi=-1;
+static bool gnss_enabled;
 
 static bool sms_public_text(const char *text)
 {
@@ -53,7 +57,21 @@ static void received_line(void)
     if (!strcmp(line,"NORMAL POWER DOWN")) {powered_down=true;transaction_result=1;}
     else if (!strcmp(line, "OK") || !strncmp(line,"CONNECT",7)) transaction_result = 1;
     else if (!strcmp(line,"NO CARRIER")) transaction_result = -1;
-    else if (!strcmp(line, "ERROR") || !strncmp(line, "+CME ERROR:", 11) || !strncmp(line, "+CMS ERROR:", 11)) {transaction_result = -1; ESP_LOGW("modem","AT error: %s",line);}
+    else if (!strcmp(line, "ERROR") || !strncmp(line, "+CME ERROR:", 11) || !strncmp(line, "+CMS ERROR:", 11)) {
+        transaction_result = -1;
+        at_errors++;
+        bool have_error_code=false;
+        if (strncmp(line, "ERROR", 5)) {
+            char *end;
+            long code = strtol(line + 11, &end, 10);
+            if (end != line + 11 && *end == 0 && code >= INT_MIN && code <= INT_MAX) {
+                last_error_code = (int)code;
+                have_error_code=true;
+            }
+        }
+        if (have_error_code) ESP_LOGW("modem", "AT error code=%d", last_error_code);
+        else ESP_LOGW("modem", "AT error");
+    }
     else if (!strncmp(line, "+CMGL:", 6)) {
         ESP_LOGI("sms","STORE %s",line);
         int index, status;
@@ -89,7 +107,7 @@ static bool at_timeout(const char *command,unsigned timeout)
     if (awaiting_terminal) {
         int64_t deadline = esp_timer_get_time() + 3000000;
         while (!transaction_result && esp_timer_get_time() < deadline) receive(50);
-        if (!transaction_result) return false;
+        if (!transaction_result) {at_timeouts++;return false;}
         awaiting_terminal = false;
     }
     receive(10);
@@ -103,6 +121,7 @@ static bool at_timeout(const char *command,unsigned timeout)
         int64_t drain=esp_timer_get_time()+2000000;
         while(esp_timer_get_time()<drain && !transaction_result) receive(50);
         awaiting_terminal = !transaction_result;
+        if (awaiting_terminal) at_timeouts++;
         ESP_LOGW("modem","AT transaction timed out");
         return false;
     }
@@ -122,13 +141,20 @@ static bool sms_send_part(const char *phone,const char *text,bool public_text,un
     uart_write_bytes(UART_NUM_1,cmd,strlen(cmd));
     int64_t deadline=esp_timer_get_time()+5000000;
     while(!saw_prompt && !transaction_result && esp_timer_get_time()<deadline) receive(50);
-    if(!saw_prompt) {ESP_LOGW("sms","TX prompt_failed to=%s",phone);uart_write_bytes(UART_NUM_1,"\x1b",1);awaiting_terminal=!transaction_result;return false;}
+    if(!saw_prompt) {
+        ESP_LOGW("sms","TX prompt_failed to=%s",phone);
+        uart_write_bytes(UART_NUM_1,"\x1b",1);
+        awaiting_terminal=!transaction_result;
+        if(awaiting_terminal) at_timeouts++;
+        return false;
+    }
     line_used=0;line_overflow=false;transaction_result=0;
     uart_write_bytes(UART_NUM_1,encoded,strlen(encoded));
     uart_write_bytes(UART_NUM_1,"\x1a",1);
     deadline=esp_timer_get_time()+60000000;
     while(!transaction_result && esp_timer_get_time()<deadline) receive(50);
     awaiting_terminal = !transaction_result;
+    if(awaiting_terminal) at_timeouts++;
     bool accepted=transaction_result==1 && strstr(response,"+CMGS:");
     int reference=-1;
     const char *confirmation=strstr(response,"+CMGS:");
@@ -152,6 +178,12 @@ static bool sms_send(const char *phone,const char *text,bool public_text)
 void modem_state(bool *sim,bool *sms,bool *registered)
 {
     *sim=ready_sim;*sms=ready_sms;*registered=network;
+}
+
+void modem_diagnostics(modem_diagnostics_t *out)
+{
+    *out=(modem_diagnostics_t){.at_timeouts=at_timeouts,.at_errors=at_errors,
+        .last_error_code=last_error_code,.signal_rssi=signal_rssi};
 }
 
 void modem_sms_poll(sms_command_fn handler)
@@ -195,7 +227,12 @@ void modem_sms_poll(sms_command_fn handler)
     }
     if(log_state) {
         if(at("AT+CPMS?")) ESP_LOGI("sms","MEMORY %s",response[0]?response:"unavailable");
-        if(at("AT+CSQ")) ESP_LOGI("modem","SIGNAL %s",response[0]?response:"unavailable");
+        if(at("AT+CSQ")) {
+            int rssi=-1,ber=-1;
+            if(sscanf(response,"+CSQ: %d,%d",&rssi,&ber)==2 && rssi>=0 && rssi<=99) signal_rssi=rssi;
+            else signal_rssi=-1;
+            ESP_LOGI("modem","SIGNAL %s",response[0]?response:"unavailable");
+        }
     }
     sms_count=0;
     if(!at_timeout("AT+CMGL=4,1",25000)) return;
@@ -249,6 +286,7 @@ static bool probe_modem(void)
                 ESP_LOGI("modem","UART ready baud=%d",rates[i]);
                 return true;
             }
+            if(!transaction_result) at_timeouts++;
         }
     }
     return false;
@@ -284,7 +322,7 @@ esp_err_t modem_start(void)
     if(at("AT+IPR=115200"))uart_set_baudrate(UART_NUM_1,115200);
 #endif
     at("AT+CGPIO=0,48,1,1");
-    at("AT+CGNSPWR=1");
+    gnss_enabled=at("AT+CGNSPWR=1");
     return ESP_OK;
 }
 
@@ -292,12 +330,39 @@ bool modem_power_off(void)
 {
     powered_down=false;
     at("AT+CGNSPWR=0");
+    gnss_enabled=false;
     at("AT+CGPIO=0,48,1,0");
     at_timeout("AT+CPOWD=1",15000);
     int64_t deadline=esp_timer_get_time()+5000000;
     while(!powered_down && esp_timer_get_time()<deadline)receive(50);
     ready_sim=false;ready_sms=false;network=false;
     return powered_down;
+}
+
+bool modem_recover(unsigned stage)
+{
+    if(stage==1) {
+        if(awaiting_terminal) {
+            int64_t deadline=esp_timer_get_time()+3000000;
+            while(!transaction_result && esp_timer_get_time()<deadline) receive(50);
+            if(transaction_result) {
+                awaiting_terminal=false;
+                transaction_result=0;
+            }
+        }
+        if(!probe_modem() || !at("ATE0") || !at_timeout("AT+CGATT=0",30000)
+                || !at_timeout("AT+COPS=0",30000)) return false;
+        if(!gnss_enabled) {
+            if(!at("AT+CGNSPWR=1")) return false;
+            gnss_enabled=true;
+        }
+        return true;
+    }
+    if(stage==2) {
+        modem_power_off();
+        return modem_start()==ESP_OK;
+    }
+    return false;
 }
 
 static bool decimal(const char *text, double *out)

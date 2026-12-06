@@ -8,6 +8,7 @@
 #include "esp_mac.h"
 #include "nvs.h"
 #include "uploader.h"
+#include "settings_report.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -21,6 +22,17 @@ static char nonce[33];
 static char device_id[13], sim_number[17];
 static uint8_t claim_key[32];
 static bool provisioned,quiesced;
+static bool boot_report_checked;
+static bool server_snapshot_for(tracker_t *source,char *reply,unsigned capacity);
+static bool runtime_save_config(const tracker_config_t *config)
+{
+    tracker_t *candidate=malloc(sizeof(*candidate));
+    char *snapshot=malloc(SETTINGS_REPORT_MAX_BYTES+1);
+    if(!candidate || !snapshot){free(candidate);free(snapshot);return false;}
+    memcpy(candidate,&tracker,sizeof(*candidate));candidate->config=*config;
+    bool ok=server_snapshot_for(candidate,snapshot,SETTINGS_REPORT_MAX_BYTES+1) && settings_report_save_config(config,snapshot);
+    free(snapshot);free(candidate);return ok;
+}
 static void hex(const uint8_t *bytes,size_t n,char *out)
 {
     for(size_t i=0;i<n;i++) snprintf(out+i*2,3,"%02x",bytes[i]);
@@ -30,7 +42,7 @@ void runtime_init(void)
     lock=xSemaphoreCreateMutex();
     assert(lock);
     ESP_ERROR_CHECK(config_load(&tracker.config));
-    tracker.save=config_save;tracker.hash=pin_hash;
+    tracker.save=runtime_save_config;tracker.hash=pin_hash;
     uint8_t mac[6]; ESP_ERROR_CHECK(esp_read_mac(mac,ESP_MAC_WIFI_STA));hex(mac,6,device_id);
     nvs_handle_t credentials;
     if(nvs_open("cloud",NVS_READONLY,&credentials)==ESP_OK) {
@@ -60,6 +72,20 @@ tracker_config_t runtime_config(void)
     xSemaphoreTake(lock,portMAX_DELAY);
     tracker_config_t c=tracker.config;
     xSemaphoreGive(lock);return c;
+}
+bool runtime_settings_report_poll(void)
+{
+    xSemaphoreTake(lock,portMAX_DELAY);
+    if(!boot_report_checked) {
+        char *snapshot=malloc(SETTINGS_REPORT_MAX_BYTES+1);
+        if(snapshot) {
+            boot_report_checked=server_snapshot_for(&tracker,snapshot,SETTINGS_REPORT_MAX_BYTES+1) &&
+                settings_report_boot(&tracker.config,snapshot);
+            free(snapshot);
+        }
+    }
+    bool expedited=settings_report_poll();
+    xSemaphoreGive(lock);return expedited;
 }
 void runtime_storage(bool sd, bool flash)
 {
@@ -168,23 +194,24 @@ static bool remote_allowed(const char *command)
     }
     return pairs>0;
 }
-static void server_snapshot(char *reply,unsigned capacity)
+static bool server_snapshot_for(tracker_t *source,char *reply,unsigned capacity)
 {
     char config[256],network[320],phones[160];
     tracker_origin_t origin={CHANNEL_SERVER,NULL,true};uint64_t now=esp_timer_get_time()/1000000;
-    tracker_command(&tracker,origin,now,"GET CONFIG",config,sizeof(config));
-    tracker_command(&tracker,origin,now,"GET NETWORK",network,sizeof(network));
-    tracker_command(&tracker,origin,now,"GET PHONES",phones,sizeof(phones));
-    snprintf(reply,capacity,"OK settings=1 %s %s %s",config+3,network+3,phones+3);
+    tracker_command(source,origin,now,"GET CONFIG",config,sizeof(config));
+    tracker_command(source,origin,now,"GET NETWORK",network,sizeof(network));
+    tracker_command(source,origin,now,"GET PHONES",phones,sizeof(phones));
+    int n=snprintf(reply,capacity,"OK settings=1 %s %s %s",config+3,network+3,phones+3);
+    return n>=0 && (unsigned)n<capacity && strlen(config)<sizeof(config)-1 && strlen(network)<sizeof(network)-1 && strlen(phones)<sizeof(phones)-1;
 }
 void runtime_server(const char *command,char *reply,unsigned capacity)
 {
     if(!remote_allowed(command)){snprintf(reply,capacity,"ERR UNSUPPORTED_COMMAND");return;}
     xSemaphoreTake(lock,portMAX_DELAY);
-    if(!strcmp(command,"GET SETTINGS"))server_snapshot(reply,capacity);
+    if(!strcmp(command,"GET SETTINGS"))server_snapshot_for(&tracker,reply,capacity);
     else {
         tracker_command(&tracker,(tracker_origin_t){CHANNEL_SERVER,NULL,true},esp_timer_get_time()/1000000,command,reply,capacity);
-        if(!strncmp(command,"SET ",4) && !strncmp(reply,"OK SAVED",8))server_snapshot(reply,capacity);
+        if(!strncmp(command,"SET ",4) && !strncmp(reply,"OK SAVED",8))server_snapshot_for(&tracker,reply,capacity);
     }
     xSemaphoreGive(lock);
 }

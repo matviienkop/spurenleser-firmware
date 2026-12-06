@@ -10,7 +10,10 @@ static cJSON *offer(void)
     cJSON_AddStringToObject(root,"chip",TRACKER_CHIP);
     cJSON_AddStringToObject(root,"layout_id",TRACKER_LAYOUT_ID);
     cJSON_AddStringToObject(root,"project_name",TRACKER_PROJECT_NAME);
-    cJSON_AddStringToObject(root,"version","0.8.0");
+    cJSON_AddStringToObject(root,"version","0.9.1");
+    cJSON_AddStringToObject(root,"signature_algorithm",OTA_SIGNATURE_ALGORITHM);
+    cJSON_AddStringToObject(root,"key_id",OTA_SIGNING_KEY_ID);
+    char signature[129];memset(signature,'0',128);signature[128]=0;cJSON_AddStringToObject(root,"signature",signature);
     cJSON_AddNumberToObject(root,"release",TRACKER_FIRMWARE_RELEASE+1);
     cJSON_AddNumberToObject(root,"size",1000000);
     cJSON_AddStringToObject(root,"sha256","0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
@@ -27,7 +30,7 @@ int main(void)
 {
     cJSON *root=offer();
     assert(accepts(root,0));assert(!accepts(root,TRACKER_FIRMWARE_RELEASE+1));cJSON_Delete(root);
-    const char *identities[]={"board_id","chip","layout_id","project_name"};
+    const char *identities[]={"board_id","chip","layout_id","project_name","signature_algorithm","key_id","signature"};
     for(unsigned i=0;i<sizeof(identities)/sizeof(identities[0]);i++) {
         root=offer();cJSON_ReplaceItemInObjectCaseSensitive(root,identities[i],cJSON_CreateString("foreign"));
         assert(!accepts(root,0));cJSON_Delete(root);
@@ -37,6 +40,7 @@ int main(void)
         root=offer();cJSON_ReplaceItemInObjectCaseSensitive(root,"release",cJSON_CreateNumber(releases[i]));
         assert(!accepts(root,0));cJSON_Delete(root);
     }
+    root=offer();cJSON_DeleteItemFromObjectCaseSensitive(root,"signature");assert(!accepts(root,0));cJSON_Delete(root);
     const double sizes[]={0,395,1000000.5,2000001};
     for(unsigned i=0;i<sizeof(sizes)/sizeof(sizes[0]);i++) {
         root=offer();cJSON_ReplaceItemInObjectCaseSensitive(root,"size",cJSON_CreateNumber(sizes[i]));

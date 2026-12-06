@@ -16,7 +16,7 @@ int main(void)
         power_reading_t reading=power_reading(true,mv);
         assert(reading.measurement_valid && reading.millivolts==mv && reading.percent==-1);
         assert(reading.source==POWER_SOURCE_EXTERNAL);
-        assert(power_interval(reading.source,reading.percent)==120);
+        assert(power_interval(reading.source,reading.percent)==30);
         assert(!power_should_sleep(reading.source));
     }
     for(int mv=2500;mv<=4350;mv++) {
@@ -39,8 +39,8 @@ int main(void)
         assert(reading.percent==-1 && reading.millivolts==0);
         assert(power_interval(reading.source,reading.percent)==900 && power_should_sleep(reading.source));
     }
-    assert(power_cycle_action(POWER_SOURCE_EXTERNAL,false,false,119999999,-1)==POWER_CYCLE_WAIT);
-    assert(power_cycle_action(POWER_SOURCE_EXTERNAL,false,false,120000000,-1)==POWER_CYCLE_MEASURE);
+    assert(power_cycle_action(POWER_SOURCE_EXTERNAL,false,false,29999999,-1)==POWER_CYCLE_WAIT);
+    assert(power_cycle_action(POWER_SOURCE_EXTERNAL,false,false,30000000,-1)==POWER_CYCLE_MEASURE);
     assert(power_cycle_action(POWER_SOURCE_EXTERNAL,false,false,240000000,-1)==POWER_CYCLE_MEASURE);
     assert(power_cycle_action(POWER_SOURCE_BATTERY,false,false,10000000,60)==POWER_CYCLE_SLEEP);
     assert(power_cycle_action(POWER_SOURCE_BATTERY,false,false,300000000,60)==POWER_CYCLE_SLEEP);
@@ -64,6 +64,8 @@ int main(void)
         assert(power_send_interval(POWER_SOURCE_BATTERY,percent,false)==(enabled?300:900));
         assert(power_motion_enabled(POWER_SOURCE_EXTERNAL,percent));
         assert(power_record_interval(POWER_SOURCE_EXTERNAL,percent,true)==30);
+        assert(power_record_interval(POWER_SOURCE_EXTERNAL,percent,false)==30);
+        assert(power_send_interval(POWER_SOURCE_EXTERNAL,percent,false)==120);
         assert(power_send_interval(POWER_SOURCE_EXTERNAL,percent,true)==120);
         assert(!power_motion_enabled(POWER_SOURCE_UNKNOWN,percent));
         assert(power_record_interval(POWER_SOURCE_UNKNOWN,percent,true)==900);
