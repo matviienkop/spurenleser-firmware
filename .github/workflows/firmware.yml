@@ -19,6 +19,8 @@ jobs:
         run: |
           . /opt/esp/idf/export.sh
           idf.py build
+      - name: Install host test dependencies
+        run: apt-get update && apt-get install -y --no-install-recommends libssl-dev
       - name: Run host tests
         run: |
           bash tests/run.sh
