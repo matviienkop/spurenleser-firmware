@@ -115,23 +115,71 @@ void ota_confirm_running(bool diagnostics_ok)
     }
     ESP_LOGI("ota","Running firmware confirmed after startup diagnostics");
 }
-static esp_http_client_handle_t request_open(const char *url,const char *authorization,const char *body)
+typedef struct {
+    int64_t started,read_us;
+    long long open_ms,write_ms,headers_ms;
+    size_t request_bytes,response_bytes;
+    int status,error;
+    bool transport_failed;
+} stream_timing_t;
+
+static void log_http(const char *request,const stream_timing_t *timing)
 {
+    ESP_LOGI("http_timing","request=%s open_ms=%lld request_body_ms=%lld fetch_headers_ms=%lld body_read_ms=%lld total_ms=%lld request_bytes=%zu response_bytes=%zu status=%d error=%d",
+        request,timing->open_ms,timing->write_ms,timing->headers_ms,(long long)(timing->read_us/1000),
+        (long long)((esp_timer_get_time()-timing->started)/1000),timing->request_bytes,timing->response_bytes,timing->status,timing->error);
+}
+
+static void log_stage(const char *stage,int64_t started)
+{
+    ESP_LOGI("timing","stage=%s ms=%lld",stage,(long long)((esp_timer_get_time()-started)/1000));
+}
+
+static int read_timed(esp_http_client_handle_t client,char *buffer,size_t length,stream_timing_t *timing)
+{
+    int64_t started=esp_timer_get_time();
+    int count=esp_http_client_read(client,buffer,length);
+    timing->read_us+=esp_timer_get_time()-started;
+    if(count>0)timing->response_bytes+=(size_t)count;
+    else if(count<0){timing->error=count;timing->transport_failed=true;}
+    return count;
+}
+
+static esp_http_client_handle_t request_open(const char *url,const char *authorization,const char *body,stream_timing_t *timing)
+{
+    *timing=(stream_timing_t){.started=esp_timer_get_time(),.open_ms=-1,.write_ms=-1,.headers_ms=-1,.status=-1,.request_bytes=body?strlen(body):0};
     esp_http_client_config_t options={.url=url,.method=body?HTTP_METHOD_POST:HTTP_METHOD_GET,.timeout_ms=15000,
         .crt_bundle_attach=esp_crt_bundle_attach,.disable_auto_redirect=true,.buffer_size=2048,.buffer_size_tx=1024,
         .transport_type=HTTP_TRANSPORT_OVER_SSL};
     esp_http_client_handle_t client=esp_http_client_init(&options);
-    if(!client)return NULL;
+    if(!client){timing->error=ESP_FAIL;return NULL;}
     esp_http_client_set_header(client,"Authorization",authorization);
     if(body)esp_http_client_set_header(client,"Content-Type","application/json");
-    int length=body?(int)strlen(body):0;
+    int length=(int)timing->request_bytes;
     const char *phase="connect";
-    bool ok=esp_http_client_open(client,length)==ESP_OK;
-    if(ok && body){phase="request_body";ok=esp_http_client_write(client,body,length)==length;}
+    int64_t started=esp_timer_get_time();
+    timing->error=esp_http_client_open(client,length);
+    timing->open_ms=(esp_timer_get_time()-started)/1000;
+    bool ok=timing->error==ESP_OK;
+    timing->transport_failed=!ok;
+    if(ok && body) {
+        phase="request_body";
+        started=esp_timer_get_time();
+        int sent=esp_http_client_write(client,body,length);
+        timing->write_ms=(esp_timer_get_time()-started)/1000;
+        ok=sent==length;
+        if(!ok){timing->error=sent<0?sent:ESP_FAIL;timing->transport_failed=true;}
+    }
     if(ok) {
         phase="response_headers";
-        ok=esp_http_client_fetch_headers(client)>=0;
+        started=esp_timer_get_time();
+        int64_t content_length=esp_http_client_fetch_headers(client);
+        timing->headers_ms=(esp_timer_get_time()-started)/1000;
+        ok=content_length>=0;
+        if(!ok){timing->error=(int)content_length;timing->transport_failed=true;}
         int status=esp_http_client_get_status_code(client);
+        timing->status=status;
+        if(status>=100 && (status<200 || status>=300))timing->transport_failed=false;
         ESP_LOGI("ota","%s response HTTP=%d",body?"Manifest":"Image",status);
         if(ok && body && status==204){esp_http_client_cleanup(client);return NULL;}
         ok=ok && status==200;
@@ -154,13 +202,15 @@ static bool image_identity(const unsigned char *prefix,const manifest_t *manifes
         memchr(description.version,0,sizeof(description.version)) &&
         !strcmp(description.project_name,TRACKER_PROJECT_NAME) && !strcmp(description.version,manifest->version);
 }
-static void download(const char *url,const char *authorization,const manifest_t *manifest,const esp_partition_t *partition,nvs_handle_t cache)
+static bool download(const char *url,const char *authorization,const manifest_t *manifest,const esp_partition_t *partition,nvs_handle_t cache)
 {
+    int64_t started=esp_timer_get_time();
     ESP_LOGI("ota","Starting release=%lu size=%lu",(unsigned long)manifest->release,(unsigned long)manifest->size);
-    if(!operation_start(DOWNLOAD_BUDGET_US)){ESP_LOGW("ota","Aborted: reason=deadline_guard");return;}
+    if(!operation_start(DOWNLOAD_BUDGET_US)){ESP_LOGW("ota","Aborted: reason=deadline_guard");log_stage("ota_download",started);return true;}
     int64_t deadline=esp_timer_get_time()+DOWNLOAD_BUDGET_US;
-    esp_http_client_handle_t client=request_open(url,authorization,NULL);
-    if(!client){operation_stop();return;}
+    stream_timing_t timing;
+    esp_http_client_handle_t client=request_open(url,authorization,NULL,&timing);
+    if(!client){operation_stop();log_http("ota_image",&timing);log_stage("ota_download",started);return !timing.transport_failed;}
     unsigned char *buffer=malloc(4096);
     esp_ota_handle_t ota=0;bool begun=false;
     const char *reason=buffer?NULL:"memory";
@@ -168,9 +218,9 @@ static void download(const char *url,const char *authorization,const manifest_t 
     size_t total=0,prefix=0,next_progress=65536;
     if(!reason && (psa_crypto_init()!=PSA_SUCCESS || psa_hash_setup(&hash,PSA_ALG_SHA_256)!=PSA_SUCCESS))reason="hash";
     while(!reason && prefix<IMAGE_PREFIX) {
-        int count=esp_http_client_read(client,(char *)buffer+prefix,IMAGE_PREFIX-prefix);
+        int count=read_timed(client,(char *)buffer+prefix,IMAGE_PREFIX-prefix,&timing);
         if(esp_timer_get_time()>=deadline)reason="deadline";
-        else if(count<=0)reason="network_prefix";
+        else if(count<=0)reason=count<0 || !esp_http_client_is_complete_data_received(client)?"network_prefix":"size";
         else prefix+=(size_t)count;
     }
     if(!reason && !image_identity(buffer,manifest))reason="identity";
@@ -193,15 +243,17 @@ static void download(const char *url,const char *authorization,const manifest_t 
             next_progress=(total/65536+1)*65536;
         }
         if(total==manifest->size)break;
-        int received=esp_http_client_read(client,(char *)buffer,4096);
-        if(received<=0){reason="network_body";break;}
+        int received=read_timed(client,(char *)buffer,4096,&timing);
+        if(received<=0){reason=received<0 || !esp_http_client_is_complete_data_received(client)?"network_body":"size";break;}
         count=(size_t)received;
     }
     if(!reason) {
-        int extra=esp_http_client_read(client,(char *)buffer,1);
+        int extra=read_timed(client,(char *)buffer,1,&timing);
         if(esp_timer_get_time()>=deadline)reason="deadline";
-        else if(extra!=0 || !esp_http_client_is_complete_data_received(client) || total!=manifest->size)reason="network_size";
+        else if(extra>0 || total!=manifest->size)reason="size";
+        else if(extra<0 || !esp_http_client_is_complete_data_received(client))reason="network_body";
     }
+    log_http("ota_image",&timing);
     unsigned char digest[32];size_t written=0;char hex[65];
     if(!reason && (psa_hash_finish(&hash,digest,sizeof(digest),&written)!=PSA_SUCCESS || written!=32))reason="hash";
     if(!reason) {
@@ -225,51 +277,64 @@ static void download(const char *url,const char *authorization,const manifest_t 
     if(!reason && esp_ota_set_boot_partition(partition)!=ESP_OK)reason="boot_selection";
     if(reason) {
         ESP_LOGW("ota","Aborted: reason=%s written=%lu/%lu",reason,(unsigned long)total,(unsigned long)manifest->size);
-        operation_stop();return;
+        operation_stop();log_stage("ota_download",started);return strncmp(reason,"network_",8)!=0;
     }
     nvs_set_u8(cache,"armed",1);nvs_commit(cache);
     operation_stop();
+    log_stage("ota_download",started);
     ESP_LOGI("ota","Verified firmware release %lu; restarting",(unsigned long)manifest->release);
     esp_restart();
+    return true;
 }
-void ota_check(const char *server,const char *authorization,bool external_power,int battery_percent)
+bool ota_check(const tracker_config_t *config,const char *authorization,bool external_power,int battery_percent)
 {
-    if(atomic_load(&unconfirmed) || (!external_power && !(battery_percent>70 && battery_percent<=100)) || !safe_power())return;
-    if(strncmp(server,"https://",8) || strlen(server)>=128 || strpbrk(server,"@?#\\\r\n\t "))return;
+    const char *server=config->server;
+    if(atomic_load(&unconfirmed) || (!external_power && !(battery_percent>70 && battery_percent<=100)) || !safe_power())return true;
+    if(strncmp(server,"https://",8) || strlen(server)>=128 || strpbrk(server,"@?#\\\r\n\t "))return true;
     const char *path=strchr(server+8,'/');size_t origin_length=path?(size_t)(path-server):strlen(server);
-    if(origin_length<=8)return;
-    const esp_partition_t *partition=esp_ota_get_next_update_partition(NULL);if(!partition)return;
-    nvs_handle_t cache;if(nvs_open("ota",NVS_READWRITE,&cache)!=ESP_OK)return;
+    if(origin_length<=8)return true;
+    const esp_partition_t *partition=esp_ota_get_next_update_partition(NULL);if(!partition)return true;
+    nvs_handle_t cache;if(nvs_open("ota",NVS_READWRITE,&cache)!=ESP_OK)return true;
     uint32_t failed=0;nvs_get_u32(cache,"failed",&failed);
-    cJSON *root=cJSON_CreateObject();if(!root){nvs_close(cache);return;}
+    cJSON *root=cJSON_CreateObject();if(!root){nvs_close(cache);return true;}
     cJSON_AddStringToObject(root,"board_id",TRACKER_BOARD_ID);cJSON_AddStringToObject(root,"chip",TRACKER_CHIP);
     cJSON_AddStringToObject(root,"layout_id",TRACKER_LAYOUT_ID);cJSON_AddStringToObject(root,"project_name",TRACKER_PROJECT_NAME);
     cJSON_AddStringToObject(root,"version",TRACKER_FIRMWARE_VERSION);cJSON_AddNumberToObject(root,"release",TRACKER_FIRMWARE_RELEASE);
     cJSON_AddBoolToObject(root,"external_power",external_power);cJSON_AddNumberToObject(root,"battery_percent",battery_percent);
     if(failed)cJSON_AddNumberToObject(root,"failed_release",failed);
-    char *body=cJSON_PrintUnformatted(root);cJSON_Delete(root);if(!body){nvs_close(cache);return;}
+    char *body=cJSON_PrintUnformatted(root);cJSON_Delete(root);if(!body){nvs_close(cache);return true;}
     char url[256];size_t end=strlen(server);while(end && server[end-1]=='/')end--;
     snprintf(url,sizeof(url),"%.*s/v1/device/firmware/check",(int)end,server);
-    if(!operation_start(45000000)){free(body);nvs_close(cache);return;}
+    if(!operation_start(45000000)){free(body);nvs_close(cache);return true;}
     ESP_LOGI("ota","Checking update; current release=%u",TRACKER_FIRMWARE_RELEASE);
-    int64_t deadline=esp_timer_get_time()+45000000;
-    esp_http_client_handle_t client=request_open(url,authorization,body);free(body);
+    int64_t started=esp_timer_get_time();
+    int64_t deadline=started+45000000;
+    stream_timing_t timing;
+    esp_http_client_handle_t client=request_open(url,authorization,body,&timing);free(body);
     char *response=calloc(1,3072);size_t length=0;bool ok=client && response;
     while(ok && length<3071) {
-        int count=esp_http_client_read(client,response+length,3071-length);
+        int count=read_timed(client,response+length,3071-length,&timing);
         if(count<0 || esp_timer_get_time()>=deadline){ok=false;break;}
         if(count==0)break;
         length+=(size_t)count;
     }
+    bool transport_ok=!timing.transport_failed;
+    if(client && response && length<3071 && !esp_http_client_is_complete_data_received(client))transport_ok=false;
+    log_http("ota_manifest",&timing);
     manifest_t manifest={0};
     if(ok)ok=length<3071 && esp_http_client_is_complete_data_received(client) && manifest_parse(response,&manifest,partition->size,IMAGE_PREFIX,failed);
+    if(ok && !ota_signature_verify(manifest.sha256,manifest.signature)) {
+        ESP_LOGW("ota","Manifest signature rejected");ok=false;
+    }
     if(client)esp_http_client_cleanup(client);
     free(response);
     operation_stop();
-    if(!ok && client)ESP_LOGW("ota","Manifest rejected: reason=network_identity_or_deadline bytes=%lu",(unsigned long)length);
+    log_stage("ota_manifest_check",started);
+    if(!ok && client)ESP_LOGW("ota","Manifest rejected: reason=network_signature_identity_or_deadline bytes=%lu",(unsigned long)length);
     if(ok) {
         snprintf(url,sizeof(url),"%.*s%s",(int)origin_length,server,manifest.path);
-        download(url,authorization,&manifest,partition,cache);
+        if(safe_power())transport_ok=download(url,authorization,&manifest,partition,cache);
     }
     nvs_close(cache);
+    return transport_ok;
 }

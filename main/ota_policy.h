@@ -1,5 +1,6 @@
 #pragma once
 #include "firmware_identity.h"
+#include "ota_signature.h"
 #include "cJSON.h"
 #include <stdbool.h>
 #include <stdint.h>
@@ -9,7 +10,7 @@
 
 typedef struct {
     uint32_t release,size;
-    char version[32],sha256[65],path[112];
+    char version[32],sha256[65],path[112],signature[129];
 } manifest_t;
 
 static inline bool string_matches(const cJSON *root,const char *key,const char *expected)
@@ -24,7 +25,10 @@ static inline bool manifest_parse(const char *text,manifest_t *manifest,size_t c
     cJSON *release=cJSON_GetObjectItemCaseSensitive(root,"release"),*size=cJSON_GetObjectItemCaseSensitive(root,"size");
     cJSON *version=cJSON_GetObjectItemCaseSensitive(root,"version"),*sha=cJSON_GetObjectItemCaseSensitive(root,"sha256");
     cJSON *path=cJSON_GetObjectItemCaseSensitive(root,"download_path");
-    bool ok=string_matches(root,"board_id",TRACKER_BOARD_ID) && string_matches(root,"chip",TRACKER_CHIP) &&
+    cJSON *signature=cJSON_GetObjectItemCaseSensitive(root,"signature");
+    bool ok=string_matches(root,"signature_algorithm",OTA_SIGNATURE_ALGORITHM) && string_matches(root,"key_id",OTA_SIGNING_KEY_ID) &&
+        cJSON_IsString(signature) && strlen(signature->valuestring)==128 && strspn(signature->valuestring,"0123456789abcdef")==128 &&
+        string_matches(root,"board_id",TRACKER_BOARD_ID) && string_matches(root,"chip",TRACKER_CHIP) &&
         string_matches(root,"layout_id",TRACKER_LAYOUT_ID) && string_matches(root,"project_name",TRACKER_PROJECT_NAME) &&
         cJSON_IsNumber(release) && isfinite(release->valuedouble) && release->valuedouble>TRACKER_FIRMWARE_RELEASE &&
         release->valuedouble<=UINT32_MAX && floor(release->valuedouble)==release->valuedouble && release->valuedouble!=failed &&
@@ -36,7 +40,7 @@ static inline bool manifest_parse(const char *text,manifest_t *manifest,size_t c
         ok=!strcmp(path->valuestring,manifest->path);
         if(ok) {
             manifest->release=(uint32_t)release->valuedouble;manifest->size=(uint32_t)size->valuedouble;
-            strcpy(manifest->sha256,sha->valuestring);strcpy(manifest->version,version->valuestring);
+            strcpy(manifest->sha256,sha->valuestring);strcpy(manifest->version,version->valuestring);strcpy(manifest->signature,signature->valuestring);
         }
     }
     cJSON_Delete(root);return ok;

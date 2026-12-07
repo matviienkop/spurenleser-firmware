@@ -1,9 +1,11 @@
 #include "modem.h"
+#include "cellular.h"
 #include "runtime.h"
 #include "gnss_fields.h"
 #include <math.h>
 #include <stdlib.h>
 #include <ctype.h>
+#include <limits.h>
 #include <strings.h>
 #include "driver/uart.h"
 #include "driver/gpio.h"
@@ -31,6 +33,11 @@ static bool powered_down;
 static uint64_t budget_until;
 static unsigned sent;
 static int delete_pending=-1;
+static unsigned at_timeouts, at_errors;
+static int last_error_code, signal_rssi=-1;
+static bool gnss_enabled;
+static bool serving_lte,serving_gsm;
+static int64_t gsm_return_since;
 
 static bool sms_public_text(const char *text)
 {
@@ -53,7 +60,21 @@ static void received_line(void)
     if (!strcmp(line,"NORMAL POWER DOWN")) {powered_down=true;transaction_result=1;}
     else if (!strcmp(line, "OK") || !strncmp(line,"CONNECT",7)) transaction_result = 1;
     else if (!strcmp(line,"NO CARRIER")) transaction_result = -1;
-    else if (!strcmp(line, "ERROR") || !strncmp(line, "+CME ERROR:", 11) || !strncmp(line, "+CMS ERROR:", 11)) {transaction_result = -1; ESP_LOGW("modem","AT error: %s",line);}
+    else if (!strcmp(line, "ERROR") || !strncmp(line, "+CME ERROR:", 11) || !strncmp(line, "+CMS ERROR:", 11)) {
+        transaction_result = -1;
+        at_errors++;
+        bool have_error_code=false;
+        if (strncmp(line, "ERROR", 5)) {
+            char *end;
+            long code = strtol(line + 11, &end, 10);
+            if (end != line + 11 && *end == 0 && code >= INT_MIN && code <= INT_MAX) {
+                last_error_code = (int)code;
+                have_error_code=true;
+            }
+        }
+        if (have_error_code) ESP_LOGW("modem", "AT error code=%d", last_error_code);
+        else ESP_LOGW("modem", "AT error");
+    }
     else if (!strncmp(line, "+CMGL:", 6)) {
         ESP_LOGI("sms","STORE %s",line);
         int index, status;
@@ -64,7 +85,7 @@ static void received_line(void)
     else if (waiting_pdu && line_used && strspn(line,"0123456789ABCDEFabcdef")==line_used) {
         if(line_used<sizeof(pdu)) strcpy(pdu,line);
         waiting_pdu=false;
-    } else if (!strncmp(line,"+CNUM:",6) || !strncmp(line,"+CGNSINF:",9) || !strncmp(line,"+CPIN:",6) || !strncmp(line,"+CREG:",6) || !strncmp(line,"+CMGS:",6) || !strncmp(line,"+CPMS:",6) || !strncmp(line,"+CSQ:",5)) {
+    } else if (!strncmp(line,"+CNUM:",6) || !strncmp(line,"+CGNSINF:",9) || !strncmp(line,"+CPIN:",6) || !strncmp(line,"+CREG:",6) || !strncmp(line,"+CGREG:",7) || !strncmp(line,"+CEREG:",7) || !strncmp(line,"+CNMP:",6) || !strncmp(line,"+CMNB:",6) || !strncmp(line,"+CPSI:",6) || !strncmp(line,"+CCLK:",6) || !strncmp(line,"+CMGS:",6) || !strncmp(line,"+CPMS:",6) || !strncmp(line,"+CSQ:",5)) {
         if(strlen(response)+line_used+2<sizeof(response)) {strcat(response,line);strcat(response,"\n");}
     } else if (!strcmp(line,"SMS Ready") || !strcmp(line,"RDY")) ready_sms=false;
 }
@@ -89,7 +110,7 @@ static bool at_timeout(const char *command,unsigned timeout)
     if (awaiting_terminal) {
         int64_t deadline = esp_timer_get_time() + 3000000;
         while (!transaction_result && esp_timer_get_time() < deadline) receive(50);
-        if (!transaction_result) return false;
+        if (!transaction_result) {at_timeouts++;return false;}
         awaiting_terminal = false;
     }
     receive(10);
@@ -103,12 +124,70 @@ static bool at_timeout(const char *command,unsigned timeout)
         int64_t drain=esp_timer_get_time()+2000000;
         while(esp_timer_get_time()<drain && !transaction_result) receive(50);
         awaiting_terminal = !transaction_result;
+        if (awaiting_terminal) at_timeouts++;
         ESP_LOGW("modem","AT transaction timed out");
         return false;
     }
     return transaction_result==1;
 }
 static bool at(const char *command) {return at_timeout(command,3000);}
+
+static bool registered_status(int status)
+{
+    return status==1 || status==5;
+}
+
+static int registration(const char *command,const char *prefix)
+{
+    if(!at(command))return -1;
+    const char *entry=response;
+    int result=-1;
+    while((entry=strstr(entry,prefix))) {
+        entry+=strlen(prefix);
+        int mode,status,used=0;
+        if(sscanf(entry," %d,%d%n",&mode,&status,&used)==2
+                && mode>=0 && mode<=5 && status>=0 && status<=10
+                && (entry[used]==',' || entry[used]=='\n' || entry[used]==0))result=status;
+    }
+    return result;
+}
+
+static int packet_registration(bool log_state)
+{
+    serving_lte=false;serving_gsm=false;
+    if(!at("AT+CPSI?"))return -1;
+    const char *entry=strstr(response,"+CPSI:");
+    char technology[24],state[24];
+    if(!entry || sscanf(entry,"+CPSI: %23[^,],%23[^,\r\n]",technology,state)!=2)return -1;
+    if(log_state)ESP_LOGI("modem","Radio=%s state=%s",technology,state);
+    if(strcmp(state,"Online"))return -1;
+    if(!strcmp(technology,"GSM")) {
+        serving_gsm=true;return registration("AT+CGREG?","+CGREG:");
+    }
+    if(!strcmp(technology,"LTE CAT-M1") || !strcmp(technology,"LTE NB-IOT")) {
+        serving_lte=true;return registration("AT+CEREG?","+CEREG:");
+    }
+    return -1;
+}
+
+static bool set_network_mode(const char *query,const char *prefix,int wanted,const char *set)
+{
+    int current=-1;
+    if(!at(query))return false;
+    const char *entry=strstr(response,prefix);
+    if(entry)sscanf(entry+strlen(prefix)," %d",&current);
+    if(current==wanted)return true;
+    if(!at_timeout(set,10000) || !at(query))return false;
+    entry=strstr(response,prefix);
+    return entry && sscanf(entry+strlen(prefix)," %d",&current)==1 && current==wanted;
+}
+
+static bool configure_apn(const tracker_config_t *config)
+{
+    if(!config->apn[0] || strpbrk(config->apn,"\"\\\r\n"))return false;
+    char cmd[128];snprintf(cmd,sizeof(cmd),"AT+CGDCONT=1,\"IP\",\"%s\"",config->apn);
+    return at(cmd);
+}
 
 static bool sms_send_part(const char *phone,const char *text,bool public_text,unsigned reference_id,unsigned part)
 {
@@ -122,13 +201,20 @@ static bool sms_send_part(const char *phone,const char *text,bool public_text,un
     uart_write_bytes(UART_NUM_1,cmd,strlen(cmd));
     int64_t deadline=esp_timer_get_time()+5000000;
     while(!saw_prompt && !transaction_result && esp_timer_get_time()<deadline) receive(50);
-    if(!saw_prompt) {ESP_LOGW("sms","TX prompt_failed to=%s",phone);uart_write_bytes(UART_NUM_1,"\x1b",1);awaiting_terminal=!transaction_result;return false;}
+    if(!saw_prompt) {
+        ESP_LOGW("sms","TX prompt_failed to=%s",phone);
+        uart_write_bytes(UART_NUM_1,"\x1b",1);
+        awaiting_terminal=!transaction_result;
+        if(awaiting_terminal) at_timeouts++;
+        return false;
+    }
     line_used=0;line_overflow=false;transaction_result=0;
     uart_write_bytes(UART_NUM_1,encoded,strlen(encoded));
     uart_write_bytes(UART_NUM_1,"\x1a",1);
     deadline=esp_timer_get_time()+60000000;
     while(!transaction_result && esp_timer_get_time()<deadline) receive(50);
     awaiting_terminal = !transaction_result;
+    if(awaiting_terminal) at_timeouts++;
     bool accepted=transaction_result==1 && strstr(response,"+CMGS:");
     int reference=-1;
     const char *confirmation=strstr(response,"+CMGS:");
@@ -152,6 +238,12 @@ static bool sms_send(const char *phone,const char *text,bool public_text)
 void modem_state(bool *sim,bool *sms,bool *registered)
 {
     *sim=ready_sim;*sms=ready_sms;*registered=network;
+}
+
+void modem_diagnostics(modem_diagnostics_t *out)
+{
+    *out=(modem_diagnostics_t){.at_timeouts=at_timeouts,.at_errors=at_errors,
+        .last_error_code=last_error_code,.signal_rssi=signal_rssi};
 }
 
 void modem_sms_poll(sms_command_fn handler)
@@ -183,11 +275,17 @@ void modem_sms_poll(sms_command_fn handler)
         }
         runtime_sim_number(number);
     }
-    if(at("AT+CREG?")) {
-        int mode,stat;
-        if(sscanf(response,"+CREG: %d,%d",&mode,&stat)==2) network=stat==1 || stat==5;
+    int cs=registration("AT+CREG?","+CREG:");
+    int packet=packet_registration(log_state);
+    network=registered_status(packet);
+    if(gsm_return_since && serving_gsm && registered_status(cs)) {
+        ESP_LOGI("timing","stage=gsm_registration_observed ms=%llu poll_limited=1",
+            (unsigned long long)((esp_timer_get_time()-gsm_return_since)/1000));
+        gsm_return_since=0;
     }
-    if(log_state) ESP_LOGI("modem","GSM registered=%u CREG=%s",network,response[0]?response:"unavailable");
+    if(log_state) {
+        ESP_LOGI("modem","Network packet_registered=%u packet_status=%d sms_registration=%d",network,packet,cs);
+    }
     if(!ready_sms) {
         ready_sms=at("AT+CMGF=0") && at("AT+CPMS=\"SM\",\"SM\",\"SM\"") && at("AT+CNMI=2,1,0,0,0");
         ESP_LOGI("modem","SMS transport ready=%u",ready_sms);
@@ -195,7 +293,12 @@ void modem_sms_poll(sms_command_fn handler)
     }
     if(log_state) {
         if(at("AT+CPMS?")) ESP_LOGI("sms","MEMORY %s",response[0]?response:"unavailable");
-        if(at("AT+CSQ")) ESP_LOGI("modem","SIGNAL %s",response[0]?response:"unavailable");
+        if(at("AT+CSQ")) {
+            int rssi=-1,ber=-1;
+            if(sscanf(response,"+CSQ: %d,%d",&rssi,&ber)==2 && rssi>=0 && rssi<=99) signal_rssi=rssi;
+            else signal_rssi=-1;
+            ESP_LOGI("modem","SIGNAL %s",response[0]?response:"unavailable");
+        }
     }
     sms_count=0;
     if(!at_timeout("AT+CMGL=4,1",25000)) return;
@@ -249,6 +352,7 @@ static bool probe_modem(void)
                 ESP_LOGI("modem","UART ready baud=%d",rates[i]);
                 return true;
             }
+            if(!transaction_result) at_timeouts++;
         }
     }
     return false;
@@ -279,12 +383,19 @@ esp_err_t modem_start(void)
         vTaskDelay(pdMS_TO_TICKS(6000));
         if (!probe_modem()) return ESP_ERR_TIMEOUT;
     }
-    if (!at("ATE0") || !at("AT+CNMP=13")) return ESP_FAIL;
+    if (!at("ATE0")) return ESP_FAIL;
+    at("AT+CLTS=1");
+    tracker_config_t settings=runtime_config();
+    if(settings.apn[0] && !configure_apn(&settings))
+        ESP_LOGW("modem","Initial APN setup failed; SMS and GNSS remain available");
+    if(!set_network_mode("AT+CMNB?","+CMNB:",3,"AT+CMNB=3")
+            || !set_network_mode("AT+CNMP?","+CNMP:",13,"AT+CNMP=13"))return ESP_FAIL;
+    ESP_LOGI("modem","Network policy: GSM for SMS; LTE-M/NB-IoT preferred for data with GSM fallback");
 #ifndef TRACKER_LOG_TEST
     if(at("AT+IPR=115200"))uart_set_baudrate(UART_NUM_1,115200);
 #endif
     at("AT+CGPIO=0,48,1,1");
-    at("AT+CGNSPWR=1");
+    gnss_enabled=at("AT+CGNSPWR=1");
     return ESP_OK;
 }
 
@@ -292,6 +403,7 @@ bool modem_power_off(void)
 {
     powered_down=false;
     at("AT+CGNSPWR=0");
+    gnss_enabled=false;
     at("AT+CGPIO=0,48,1,0");
     at_timeout("AT+CPOWD=1",15000);
     int64_t deadline=esp_timer_get_time()+5000000;
@@ -300,12 +412,63 @@ bool modem_power_off(void)
     return powered_down;
 }
 
+bool modem_recover(unsigned stage)
+{
+    if(stage==1) {
+        if(awaiting_terminal) {
+            int64_t deadline=esp_timer_get_time()+3000000;
+            while(!transaction_result && esp_timer_get_time()<deadline) receive(50);
+            if(transaction_result) {
+                awaiting_terminal=false;
+                transaction_result=0;
+            }
+        }
+        if(!probe_modem() || !at("ATE0") || !at_timeout("AT+CGATT=0",30000)
+                || !at_timeout("AT+COPS=0",30000)) return false;
+        if(!gnss_enabled) {
+            if(!at("AT+CGNSPWR=1")) return false;
+            gnss_enabled=true;
+        }
+        return true;
+    }
+    if(stage==2) {
+        modem_power_off();
+        return modem_start()==ESP_OK;
+    }
+    return false;
+}
+
 static bool decimal(const char *text, double *out)
 {
     if (!*text) return false;
     char *end;
     *out = strtod(text, &end);
     return !*end && isfinite(*out);
+}
+
+bool modem_read_time(time_t *utc)
+{
+    if(!ready_sim || !at("AT+CCLK?"))return false;
+    const char *entry=strstr(response,"+CCLK:");
+    char clock[24];int used=0;
+    if(!entry || sscanf(entry,"+CCLK: \"%20[^\"\r\n]\"%n",clock,&used)!=1 || !used || strlen(clock)!=20
+            || (entry[used]!='\n' && entry[used]!=0))return false;
+    for(unsigned i=0;i<20;i++) {
+        char expected=i==2 || i==5?'/':i==8?',':i==11 || i==14?':':0;
+        if(expected) {if(clock[i]!=expected)return false;}
+        else if(i==17) {if(clock[i]!='+' && clock[i]!='-')return false;}
+        else if(!isdigit((unsigned char)clock[i]))return false;
+    }
+    int year,month,day,hour,minute,second,zone;char sign;
+    if(sscanf(clock,"%2d/%2d/%2d,%2d:%2d:%2d%c%2d",&year,&month,&day,&hour,&minute,&second,&sign,&zone)!=8
+            || year<25 || month<1 || month>12 || day<1 || day>31 || hour>23 || minute>59 || second>59
+            || zone>(sign=='-'?47:48))return false;
+    struct tm value={.tm_year=year+100,.tm_mon=month-1,.tm_mday=day,.tm_hour=hour,.tm_min=minute,.tm_sec=second};
+    time_t result=mktime(&value);
+    if(result<0 || value.tm_year!=year+100 || value.tm_mon!=month-1 || value.tm_mday!=day)return false;
+    result+=(sign=='-'?1:-1)*zone*15*60;
+    if(result<1735689600)return false;
+    *utc=result;return true;
 }
 
 bool modem_read_fix(tracker_fix_t *fix)
@@ -328,21 +491,72 @@ bool modem_read_fix(tracker_fix_t *fix)
     return true;
 }
 
-#ifndef TRACKER_LOG_TEST
-bool modem_data_begin(const tracker_config_t *config)
+static bool restore_sms_network(void)
 {
-    if(!ready_sim || !network || !config->apn[0])return false;
-    int mode=0,status=0;
-    if(!at("AT+CREG?") || sscanf(response,"+CREG: %d,%d",&mode,&status)!=2 || (status!=1 && !(status==5 && config->roaming)))return false;
-    if(strpbrk(config->apn,"\"\\\r\n"))return false;
-    char cmd[128];snprintf(cmd,sizeof(cmd),"AT+CGDCONT=1,\"IP\",\"%s\"",config->apn);
-    if(!at(cmd) || !at("AT&D2"))return false;
-    if(!at_timeout("AT+CGATT=1",30000))return false;
-    ESP_LOGI("cellular","Dialing mobile data");
-    return at_timeout("ATD*99***1#",30000);
+    network=false;
+    int64_t started=esp_timer_get_time();
+    bool restored=set_network_mode("AT+CNMP?","+CNMP:",13,"AT+CNMP=13");
+    ESP_LOGI("timing","stage=gsm_select ms=%llu ok=%u",(unsigned long long)((esp_timer_get_time()-started)/1000),restored);
+    if(!restored) {
+        ESP_LOGW("modem","Could not restore GSM for SMS");return false;
+    }
+    gsm_return_since=started;
+    ESP_LOGI("modem","GSM selected for SMS; waiting for network registration");
+    return true;
 }
+
+static bool wait_data_registration(bool lte,bool roaming,unsigned timeout_ms)
+{
+    int64_t started=esp_timer_get_time();
+    uint64_t deadline=started+(uint64_t)timeout_ms*1000;
+    int status=-1;bool allowed=false;
+    do {
+        status=packet_registration(false);
+        if((lte?serving_lte:serving_gsm) && registered_status(status)) {
+            network=true;allowed=status==1 || roaming;break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    } while((uint64_t)esp_timer_get_time()<deadline);
+    if(!allowed)network=false;
+    ESP_LOGI("timing","stage=%s_registration ms=%llu status=%d allowed=%u",lte?"lte":"gsm",
+        (unsigned long long)((esp_timer_get_time()-started)/1000),status,allowed);
+    return allowed;
+}
+
+bool modem_data_begin(const tracker_config_t *config,bool prefer_lte)
+{
+    int64_t started=esp_timer_get_time();
+    bool configured=ready_sim && configure_apn(config);
+    ESP_LOGI("timing","stage=apn ms=%llu ok=%u",(unsigned long long)((esp_timer_get_time()-started)/1000),configured);
+    if(!configured)return false;
+    bool allowed=false;
+    if(prefer_lte) {
+        ESP_LOGI("cellular","Selecting LTE for data; SMS polling pauses during exchange");
+        started=esp_timer_get_time();
+        bool selected=set_network_mode("AT+CNMP?","+CNMP:",38,"AT+CNMP=38");
+        ESP_LOGI("timing","stage=lte_select ms=%llu ok=%u",(unsigned long long)((esp_timer_get_time()-started)/1000),selected);
+        allowed=selected && wait_data_registration(true,config->roaming,45000);
+    }
+    bool using_lte=allowed;
+    if(!allowed) {
+        if(prefer_lte)ESP_LOGI("cellular","LTE unavailable or roaming disallowed; trying GSM data");
+        allowed=restore_sms_network() && wait_data_registration(false,config->roaming,30000);
+    }
+    started=esp_timer_get_time();
+    bool attached=allowed && at("AT&D2") && at_timeout("AT+CGATT=1",30000);
+    ESP_LOGI("timing","stage=packet_attach ms=%llu ok=%u",(unsigned long long)((esp_timer_get_time()-started)/1000),attached);
+    if(!attached) {restore_sms_network();return false;}
+    ESP_LOGI("cellular","Dialing mobile data over %s",using_lte?"LTE":"GSM");
+    started=esp_timer_get_time();
+    bool connected=at_timeout("ATD*99***1#",30000);
+    ESP_LOGI("timing","stage=modem_dial ms=%llu ok=%u",(unsigned long long)((esp_timer_get_time()-started)/1000),connected);
+    if(connected)return true;
+    modem_data_end();return false;
+}
+
 void modem_data_end(void)
 {
+    int64_t started=esp_timer_get_time();
     gpio_set_level(GPIO_NUM_25,1);vTaskDelay(pdMS_TO_TICKS(1100));gpio_set_level(GPIO_NUM_25,0);
     vTaskDelay(pdMS_TO_TICKS(300));
     line_used=0;line_overflow=false;transaction_result=0;awaiting_terminal=false;
@@ -351,9 +565,10 @@ void modem_data_end(void)
         line_used=0;line_overflow=false;transaction_result=0;awaiting_terminal=false;
         at("ATH");
     }
+    ESP_LOGI("timing","stage=modem_hangup ms=%llu",(unsigned long long)((esp_timer_get_time()-started)/1000));
     ESP_LOGI("cellular","Returned to modem commands");
+    restore_sms_network();
 }
-#endif
 
 void modem_save_sleep(modem_sleep_state_t *state,unsigned sleep_seconds)
 {

@@ -135,12 +135,16 @@ int main(void)
     sms(&rebooted, owner, 7, "STATUS"); assert(strstr(reply, "Владелец: задан"));
     sms(&rebooted, visitor, 1806, "AUTH 87654321"); assert(strstr(reply, "OK AUTH"));
     sms(&rebooted, owner, 1807, "PIN SET 24681357"); assert(strstr(reply, "OK SAVED"));
-    sms(&rebooted, visitor, 1808, "STATUS"); assert(strstr(reply, "AUTH required"));
+    sms(&rebooted, visitor, 1808, "LOC"); assert(strstr(reply, "AUTH required"));
+    sms(&rebooted, visitor, 1808, "STATUS"); assert(!reply[0]);
     tracker_command(&rebooted, (tracker_origin_t){CHANNEL_BLE, NULL, false}, 1809, "STATUS", reply, sizeof(reply));
     assert(strstr(reply, "UNAUTHORIZED"));
     sms(&rebooted, owner, 1810, "LOC"); assert(strstr(reply, "Координаты пока не получены"));
     rebooted.fix_valid=true;rebooted.fix_at=1800;rebooted.latitude=52;rebooted.longitude=21;strcpy(rebooted.utc,"20261202120000.000");
-    sms(&rebooted, owner, 1810, "LOC"); assert(strstr(reply,"10 с назад") && strstr(reply,"?q=52.000000,"));
+    sms(&rebooted, owner, 1810, "LOC");
+    assert(strstr(reply,"широта 52.000000, долгота 21.000000") && strstr(reply,"Возраст: 10 с"));
+    assert(strstr(reply,"https://maps.google.com/?q=52.000000,21.000000"));
+    sms(&rebooted, owner, 1799, "LOC"); assert(strstr(reply,"Возраст: неизвестен"));
     rebooted.sim_ready=true;rebooted.registered=true;rebooted.flash_ready=true;
     sms(&rebooted,owner,1810,"status");
     assert(strstr(reply,"SIM: готова") && strstr(reply,"Сеть: подключена"));

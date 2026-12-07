@@ -9,7 +9,7 @@ cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=address,undefined -I../main \
   ../main/sms_pdu.c pdu_test.c -o build/pdu_test
 ASAN_OPTIONS=detect_leaks=0 ./build/pdu_test
 cc -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -g -fsanitize=address,undefined \
-  -Ifakes -I../main ../main/tracker.c ../main/runtime.c runtime_test.c -lcrypto -o build/runtime_test
+  -Ifakes -I../main ../main/tracker.c ../main/runtime.c ../main/settings_report.c runtime_test.c -lcrypto -o build/runtime_test
 ASAN_OPTIONS=detect_leaks=0 ./build/runtime_test
 cc -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -g -fsanitize=address,undefined \
   -DTRACKER_LOG_TEST -Ifakes -I../main ../main/modem.c ../main/sms_pdu.c modem_test.c -lm -o build/modem_test
@@ -28,6 +28,12 @@ cc -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -g -fsanitize=addres
   upload_queue_test.c ../main/flash_ring.c ../managed_components/espressif__cjson/cJSON/cJSON.c -lm -o build/upload_queue_test
 ASAN_OPTIONS=detect_leaks=0 ./build/upload_queue_test
 
+cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=address,undefined \
+  -DTRACKER_LOG_TEST -Dtime=test_clock -Iuploader_fakes -Ifakes -I../main \
+  -I../managed_components/espressif__cjson/cJSON ../main/uploader.c uploader_test.c \
+  ../managed_components/espressif__cjson/cJSON/cJSON.c -lm -o build/uploader_test
+ASAN_OPTIONS=detect_leaks=0 ./build/uploader_test
+
 cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=address,undefined -I../main \
   ../main/power_policy.c power_policy_test.c -o build/power_policy_test
 ASAN_OPTIONS=detect_leaks=0 ./build/power_policy_test
@@ -40,3 +46,10 @@ ASAN_OPTIONS=detect_leaks=0 ./build/ota_policy_test
 cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=address,undefined -I../main \
   ../main/motion_policy.c motion_policy_test.c -lm -o build/motion_policy_test
 ASAN_OPTIONS=detect_leaks=0 ./build/motion_policy_test
+
+cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=address,undefined -I../main \
+  ../main/retry_policy.c retry_policy_test.c -o build/retry_policy_test
+ASAN_OPTIONS=detect_leaks=0 ./build/retry_policy_test
+cc -std=c11 -Wall -Wextra -Werror -g -fsanitize=address,undefined \
+  -Isignature_fakes -I../main ../main/ota_signature.c ota_signature_test.c -lcrypto -o build/ota_signature_test
+ASAN_OPTIONS=detect_leaks=0 ./build/ota_signature_test

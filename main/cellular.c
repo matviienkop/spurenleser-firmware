@@ -3,6 +3,7 @@
 #include "driver/uart.h"
 #include "esp_event.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "esp_netif.h"
 #include "esp_netif_ppp.h"
 #include "lwip/inet.h"
@@ -44,8 +45,9 @@ static void reader(void *arg)
     }
     xEventGroupSetBits(events,RX_STOPPED);vTaskDelete(NULL);
 }
-bool cellular_connect(const tracker_config_t *config)
+bool cellular_connect(const tracker_config_t *config,bool prefer_lte)
 {
+    int64_t started=esp_timer_get_time();
     if(!netif) {
         ESP_ERROR_CHECK(esp_netif_init());
         esp_err_t error=esp_event_loop_create_default();if(error!=ESP_OK && error!=ESP_ERR_INVALID_STATE)return false;
@@ -58,20 +60,27 @@ bool cellular_connect(const tracker_config_t *config)
         esp_netif_ppp_config_t ppp={.ppp_error_event_enabled=true};ESP_ERROR_CHECK(esp_netif_ppp_set_params(netif,&ppp));
     }
     ESP_ERROR_CHECK(esp_netif_ppp_set_auth(netif,config->apn_user[0]?NETIF_PPP_AUTHTYPE_PAP:NETIF_PPP_AUTHTYPE_NONE,config->apn_user,config->apn_pass));
-    if(!modem_data_begin(config))return false;
+    ESP_LOGI("timing","stage=ppp_setup ms=%llu",(unsigned long long)((esp_timer_get_time()-started)/1000));
+    if(!modem_data_begin(config,prefer_lte))return false;
+    started=esp_timer_get_time();
     xEventGroupClearBits(events,CONNECTED|CLOSED|RX_STOPPED);atomic_store(&receiving,true);
     if(xTaskCreate(reader,"ppp_uart",4096,NULL,5,NULL)!=pdPASS) {atomic_store(&receiving,false);modem_data_end();return false;}
     esp_netif_action_start(netif,NULL,0,NULL);
     EventBits_t bits=xEventGroupWaitBits(events,CONNECTED|CLOSED,pdFALSE,pdFALSE,pdMS_TO_TICKS(45000));
+    ESP_LOGI("timing","stage=ppp_negotiation ms=%llu ok=%u",(unsigned long long)((esp_timer_get_time()-started)/1000),(bits&CONNECTED)!=0);
     if(bits&CONNECTED)return true;
     cellular_disconnect();return false;
 }
 void cellular_disconnect(void)
 {
     if(!netif || !atomic_load(&receiving))return;
+    int64_t started=esp_timer_get_time();
     esp_netif_action_stop(netif,NULL,0,NULL);
     xEventGroupWaitBits(events,CLOSED,pdFALSE,pdFALSE,pdMS_TO_TICKS(8000));
+    ESP_LOGI("timing","stage=ppp_stop ms=%llu",(unsigned long long)((esp_timer_get_time()-started)/1000));
+    started=esp_timer_get_time();
     atomic_store(&receiving,false);
     xEventGroupWaitBits(events,RX_STOPPED,pdFALSE,pdFALSE,portMAX_DELAY);
+    ESP_LOGI("timing","stage=ppp_rx_stop ms=%llu",(unsigned long long)((esp_timer_get_time()-started)/1000));
     modem_data_end();
 }

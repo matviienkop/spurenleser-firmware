@@ -25,7 +25,7 @@ power_reading_t power_reading(bool measurement_valid,int millivolts)
 }
 unsigned power_interval(power_source_t source,int percent)
 {
-    if(source==POWER_SOURCE_EXTERNAL)return 120;
+    if(source==POWER_SOURCE_EXTERNAL)return 30;
     return source==POWER_SOURCE_BATTERY?battery_interval(percent):900;
 }
 bool power_should_sleep(power_source_t source) {return source!=POWER_SOURCE_EXTERNAL;}
@@ -52,5 +52,6 @@ unsigned power_record_interval(power_source_t source,int percent,bool moving)
 }
 unsigned power_send_interval(power_source_t source,int percent,bool moving)
 {
+    if(source==POWER_SOURCE_EXTERNAL)return 120;
     return moving && power_motion_enabled(source,percent)?120:power_interval(source,percent);
 }

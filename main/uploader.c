@@ -17,11 +17,45 @@
 
 static atomic_int last_status;
 int uploader_last_status(void) {return atomic_load(&last_status);}
-typedef struct {char data[4096];size_t used;bool overflow;} reply_t;
+typedef struct {
+    char data[4096];
+    size_t used,response_bytes;
+    bool overflow,transport_failed;
+    int64_t connected,headers_sent,status_received,headers_received,finished;
+} reply_t;
+
+static long long elapsed_ms(int64_t start,int64_t end)
+{
+    return start && end>=start?(end-start)/1000:-1;
+}
+
+static void log_stage(const char *stage,int64_t start)
+{
+    ESP_LOGI("timing","stage=%s ms=%lld",stage,elapsed_ms(start,esp_timer_get_time()));
+}
+
+static void log_http(const char *request,const reply_t *reply,int64_t start,size_t request_bytes,int status,esp_err_t error)
+{
+    int64_t end=esp_timer_get_time();
+    ESP_LOGI("http_timing","request=%s connect_ms=%lld request_headers_ms=%lld body_and_status_ms=%lld response_headers_ms=%lld response_body_ms=%lld total_ms=%lld request_bytes=%zu response_bytes=%zu status=%d error=%d overflow=%u",
+        request,elapsed_ms(start,reply->connected),elapsed_ms(reply->connected,reply->headers_sent),
+        elapsed_ms(reply->headers_sent,reply->status_received),elapsed_ms(reply->status_received,reply->headers_received),
+        elapsed_ms(reply->headers_received,reply->finished?reply->finished:end),elapsed_ms(start,end),
+        request_bytes,reply->response_bytes,status,(int)error,(unsigned)reply->overflow);
+}
 static esp_err_t receive(esp_http_client_event_t *event)
 {
     reply_t *reply=event->user_data;
+    switch(event->event_id) {
+    case HTTP_EVENT_ON_CONNECTED: reply->connected=esp_timer_get_time();break;
+    case HTTP_EVENT_HEADERS_SENT: reply->headers_sent=esp_timer_get_time();break;
+    case HTTP_EVENT_ON_STATUS_CODE: reply->status_received=esp_timer_get_time();break;
+    case HTTP_EVENT_ON_HEADERS_COMPLETE: reply->headers_received=esp_timer_get_time();break;
+    case HTTP_EVENT_ON_FINISH: reply->finished=esp_timer_get_time();break;
+    default: break;
+    }
     if(event->event_id==HTTP_EVENT_ON_DATA && event->data_len>0) {
+        reply->response_bytes+=(size_t)event->data_len;
         if(reply->used+event->data_len>=sizeof(reply->data)){reply->overflow=true;return ESP_FAIL;}
         memcpy(reply->data+reply->used,event->data,event->data_len);reply->used+=event->data_len;reply->data[reply->used]=0;
     }
@@ -39,16 +73,22 @@ static bool acknowledged(const upload_batch_t *batch,const char *response)
     }
     cJSON_Delete(root);return ok;
 }
-static int exchange(const char *url,const char *authorization,const char *body,reply_t *reply)
+static int exchange(const char *request,const char *url,const char *authorization,const char *body,reply_t *reply)
 {
     memset(reply,0,sizeof(*reply));
     esp_http_client_config_t options={.url=url,.method=body?HTTP_METHOD_POST:HTTP_METHOD_GET,.timeout_ms=25000,.crt_bundle_attach=esp_crt_bundle_attach,.event_handler=receive,.user_data=reply,.disable_auto_redirect=true,.buffer_size=2048,.buffer_size_tx=1024};
-    esp_http_client_handle_t client=esp_http_client_init(&options);if(!client)return -1;
+    int64_t started=esp_timer_get_time();
+    size_t request_bytes=body?strlen(body):0;
+    esp_http_client_handle_t client=esp_http_client_init(&options);
+    if(!client){log_http(request,reply,started,request_bytes,-1,ESP_FAIL);return -1;}
     esp_http_client_set_header(client,"Authorization",authorization);
-    if(body){esp_http_client_set_header(client,"Content-Type","application/json");esp_http_client_set_post_field(client,body,strlen(body));}
+    if(body){esp_http_client_set_header(client,"Content-Type","application/json");esp_http_client_set_post_field(client,body,request_bytes);}
     esp_err_t error=esp_http_client_perform(client);
-    int status=error==ESP_OK && !reply->overflow?esp_http_client_get_status_code(client):-1;
-    esp_http_client_cleanup(client);return status;
+    int status=esp_http_client_get_status_code(client);
+    reply->transport_failed=error!=ESP_OK && !reply->overflow && (status<100 || (status>=200 && status<300));
+    log_http(request,reply,started,request_bytes,status,error);
+    esp_http_client_cleanup(client);
+    return error==ESP_OK && !reply->overflow?status:-1;
 }
 typedef struct {char server[128];char id[25];char result[1025];uint8_t pending;} remote_result_t;
 static bool send_result(nvs_handle_t cache,remote_result_t *saved,const char *authorization,reply_t *reply)
@@ -56,7 +96,7 @@ static bool send_result(nvs_handle_t cache,remote_result_t *saved,const char *au
     cJSON *root=cJSON_CreateObject();if(!root)return false;cJSON_AddStringToObject(root,"result",saved->result);
     char *body=cJSON_PrintUnformatted(root);cJSON_Delete(root);if(!body)return false;
     char url[240];snprintf(url,sizeof(url),"%s/v1/device/commands/%s/result",saved->server,saved->id);
-    int status=exchange(url,authorization,body,reply);free(body);
+    int status=exchange("commands_result",url,authorization,body,reply);free(body);
     ESP_LOGI("upload","Command result acknowledgement HTTP=%d",status);
     if(status!=204 && status!=401 && status!=404 && status!=409)return false;
     saved->pending=0;
@@ -72,7 +112,7 @@ static void commands(const char *server,const char *authorization,reply_t *reply
     saved.server[127]=0;saved.id[24]=0;saved.result[1024]=0;
     if(saved.pending && !send_result(cache,&saved,authorization,reply)){nvs_close(cache);return;}
     char url[240];snprintf(url,sizeof(url),"%s/v1/device/commands/next",server);
-    if(exchange(url,authorization,NULL,reply)!=200){nvs_close(cache);return;}
+    if(exchange("commands_poll",url,authorization,NULL,reply)!=200){nvs_close(cache);return;}
     cJSON *root=cJSON_Parse(reply->data);
     cJSON *id=cJSON_GetObjectItemCaseSensitive(root,"id"),*text=cJSON_GetObjectItemCaseSensitive(root,"text");
     if(!cJSON_IsString(id) || !cJSON_IsString(text) || strlen(id->valuestring)!=24 || strspn(id->valuestring,"0123456789abcdef")!=24 || strlen(text->valuestring)>=TRACKER_COMMAND_SIZE){cJSON_Delete(root);nvs_close(cache);return;}
@@ -87,38 +127,100 @@ static void commands(const char *server,const char *authorization,reply_t *reply
     }
     send_result(cache,&saved,authorization,reply);nvs_close(cache);
 }
-void uploader_run(const tracker_config_t *config)
+static upload_result_t upload_attempt(const tracker_config_t *config,bool prefer_lte)
 {
-    if(!config->phones[0][0] || !config->apn[0] || strncmp(config->server,"https://",8) || time(NULL)<1735689600)return;
+    int64_t started=esp_timer_get_time();
+    upload_result_t report={.kind=UPLOAD_SKIPPED};
+    if(!config->phones[0][0] || !config->apn[0] || strncmp(config->server,"https://",8) || time(NULL)<1735689600)return report;
     nvs_handle_t handle;char token[128];size_t length=sizeof(token);
-    if(nvs_open("cloud",NVS_READONLY,&handle)!=ESP_OK)return;
-    esp_err_t loaded=nvs_get_str(handle,"device_token",token,&length);nvs_close(handle);if(loaded!=ESP_OK)return;
+    if(nvs_open("cloud",NVS_READONLY,&handle)!=ESP_OK)return report;
+    esp_err_t loaded=nvs_get_str(handle,"device_token",token,&length);nvs_close(handle);if(loaded!=ESP_OK)return report;
     upload_batch_t *batch=calloc(1,sizeof(*batch));reply_t *reply=calloc(1,sizeof(*reply));
-    if(!batch || !reply){free(batch);free(reply);return;}
+    if(!batch || !reply){free(batch);free(reply);return report;}
+    int64_t stage=esp_timer_get_time();
     bool has_batch=upload_queue_read(config->server,batch);
-    if(!cellular_connect(config)){atomic_store(&last_status,-1);free(batch);free(reply);return;}
+    log_stage("queue_read_initial",stage);
+    stage=esp_timer_get_time();
+    bool connected=cellular_connect(config,prefer_lte);
+    log_stage("cellular_connect",stage);
+    if(!connected) {
+        atomic_store(&last_status,-1);report.kind=UPLOAD_CONNECT_FAILED;
+        free(batch);free(reply);log_stage("uploader_attempt",started);return report;
+    }
+    report.kind=UPLOAD_SUCCESS;
     char url[160],authorization[136];
     size_t end=strlen(config->server);while(end && config->server[end-1]=='/')end--;
     snprintf(url,sizeof(url),"%.*s/v1/telemetry",(int)end,config->server);
     snprintf(authorization,sizeof(authorization),"Bearer %s",token);
     int64_t deadline=esp_timer_get_time()+35000000;
+    stage=esp_timer_get_time();
+    memset(reply,0,sizeof(*reply));
     commands(config->server,authorization,reply);
+    log_stage("commands",stage);
+    if(reply->transport_failed){report.kind=UPLOAD_TRANSPORT_FAILED;goto disconnect;}
+    stage=esp_timer_get_time();
+    runtime_settings_report_poll();
+    log_stage("settings",stage);
+    stage=esp_timer_get_time();
+    has_batch=upload_queue_read(config->server,batch);
+    log_stage("queue_read",stage);
     for(unsigned attempt=0;has_batch && attempt<8;attempt++) {
         memset(reply,0,sizeof(*reply));
+        size_t request_bytes=strlen(batch->body);
         esp_http_client_config_t options={.url=url,.method=HTTP_METHOD_POST,.timeout_ms=25000,.crt_bundle_attach=esp_crt_bundle_attach,.event_handler=receive,.user_data=reply,.disable_auto_redirect=true,.buffer_size=2048,.buffer_size_tx=1024};
-        esp_http_client_handle_t client=esp_http_client_init(&options);if(!client)break;
+        stage=esp_timer_get_time();
+        esp_http_client_handle_t client=esp_http_client_init(&options);
+        if(!client){report.kind=UPLOAD_STORAGE_FAILED;log_http("telemetry",reply,stage,request_bytes,-1,ESP_FAIL);break;}
         esp_http_client_set_header(client,"Content-Type","application/json");esp_http_client_set_header(client,"Authorization",authorization);
-        esp_http_client_set_post_field(client,batch->body,strlen(batch->body));
-        esp_err_t result=esp_http_client_perform(client);int status=esp_http_client_get_status_code(client);esp_http_client_cleanup(client);
+        esp_http_client_set_post_field(client,batch->body,request_bytes);
+        esp_err_t result=esp_http_client_perform(client);int status=esp_http_client_get_status_code(client);
+        log_http("telemetry",reply,stage,request_bytes,status,result);
+        esp_http_client_cleanup(client);
         atomic_store(&last_status,result==ESP_OK?status:-2);
-        if(result!=ESP_OK || status!=200 || reply->overflow || !acknowledged(batch,reply->data)) {ESP_LOGW("upload","Delivery not confirmed: transport=%d HTTP=%d",result,status);break;}
-        if(!upload_queue_ack(batch)){ESP_LOGW("upload","Cannot persist acknowledgement; will replay safely");break;}
+        report.http_status=result==ESP_OK?status:0;
+        stage=esp_timer_get_time();
+        bool accepted=result==ESP_OK && status==200 && !reply->overflow && acknowledged(batch,reply->data);
+        log_stage("ack_validate",stage);
+        if(!accepted) {report.kind=result!=ESP_OK && !reply->overflow && (status<100 || (status>=200 && status<300))?UPLOAD_TRANSPORT_FAILED:UPLOAD_HTTP_FAILED;ESP_LOGW("upload","Delivery not confirmed: transport=%d HTTP=%d",result,status);break;}
+        stage=esp_timer_get_time();
+        bool persisted=upload_queue_ack(batch);
+        log_stage("ack_persist",stage);
+        if(!persisted){report.kind=UPLOAD_STORAGE_FAILED;ESP_LOGW("upload","Cannot persist acknowledgement; will replay safely");break;}
+        report.acknowledged+=batch->count;
         ESP_LOGI("upload","Server acknowledged %u events",batch->count);
-        if(esp_timer_get_time()>=deadline || !upload_queue_read(config->server,batch))break;
+        stage=esp_timer_get_time();
+        if(stage>=deadline)break;
+        has_batch=upload_queue_read(config->server,batch);
+        log_stage("queue_read",stage);
+        if(!has_batch)break;
     }
+    if(report.kind!=UPLOAD_SUCCESS)goto disconnect;
     bool external_power;int battery_percent;
     runtime_power(&external_power,&battery_percent);
-    ota_check(config->server,authorization,external_power,battery_percent);
+    stage=esp_timer_get_time();
+    if(!ota_check(config,authorization,external_power,battery_percent))report.kind=UPLOAD_TRANSPORT_FAILED;
+    log_stage("ota_check",stage);
+disconnect:
+    if(report.kind==UPLOAD_TRANSPORT_FAILED)atomic_store(&last_status,-2);
     memset(token,0,sizeof(token));memset(authorization,0,sizeof(authorization));
-    cellular_disconnect();free(batch);free(reply);
+    stage=esp_timer_get_time();
+    cellular_disconnect();
+    log_stage("cellular_disconnect",stage);
+    free(batch);free(reply);
+    log_stage("uploader_attempt",started);
+    return report;
+}
+
+upload_result_t uploader_run(const tracker_config_t *config)
+{
+    int64_t started=esp_timer_get_time();
+    upload_result_t result=upload_attempt(config,true);
+    if(result.kind==UPLOAD_CONNECT_FAILED || result.kind==UPLOAD_TRANSPORT_FAILED) {
+        ESP_LOGW("upload","Data connection or HTTPS transport failed; retrying exchange once over GSM");
+        unsigned acknowledged=result.acknowledged;
+        result=upload_attempt(config,false);
+        result.acknowledged+=acknowledged;
+    }
+    log_stage("uploader_total",started);
+    return result;
 }

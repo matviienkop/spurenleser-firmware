@@ -1,4 +1,5 @@
 #include "storage.h"
+#include "settings_report.h"
 #include <string.h>
 #include "nvs.h"
 #include "esp_random.h"
@@ -6,6 +7,9 @@
 
 esp_err_t config_load(tracker_config_t *config)
 {
+    esp_err_t state_error=settings_report_config_load(config);
+    if(state_error==ESP_OK)return tracker_config_valid(config)?ESP_OK:ESP_ERR_INVALID_STATE;
+    if(state_error!=ESP_ERR_NVS_NOT_FOUND)return state_error;
     nvs_handle_t handle;
     esp_err_t err = nvs_open("tracker", NVS_READWRITE, &handle);
     if (err != ESP_OK) return err;
@@ -36,14 +40,7 @@ esp_err_t config_load(tracker_config_t *config)
 }
 
 bool config_save(const tracker_config_t *config)
-{
-    nvs_handle_t handle;
-    if (nvs_open("tracker", NVS_READWRITE, &handle) != ESP_OK) return false;
-    esp_err_t err = nvs_set_blob(handle, "config", config, sizeof(*config));
-    if (err == ESP_OK) err = nvs_commit(handle);
-    nvs_close(handle);
-    return err == ESP_OK;
-}
+{ return settings_report_config_save(config); }
 
 bool pin_hash(const uint8_t salt[16], const char *pin, uint8_t out[32])
 {
