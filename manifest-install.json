@@ -1,0 +1,48 @@
+{
+  "board_id": "lilygo_t_sim7000g_20200415",
+  "chip": "esp32",
+  "layout_id": "tracker_ota_v1",
+  "project_name": "spurtrak_tsim7000g_20200415",
+  "version": "0.10.3",
+  "release": 1003,
+  "commit": "ab3533328c0e44e8850dbeaf913a854b46ccb552",
+  "name": "Spurenleser",
+  "flash_size": 16777216,
+  "partition_table": {
+    "path": "releases/ab3533328c0e44e8850dbeaf913a854b46ccb552/spurenleser-lilygo_t_sim7000g_20200415-0.10.3-ab3533328c0e-partition-table.bin",
+    "offset": 32768,
+    "size": 3072,
+    "sha256": "011c7b20a6a6825b175aa927efb245e8e25baeb4353e8d0a179da9598adf4578"
+  },
+  "builds": [
+    {
+      "chipFamily": "ESP32",
+      "parts": [
+        {
+          "path": "releases/ab3533328c0e44e8850dbeaf913a854b46ccb552/spurenleser-lilygo_t_sim7000g_20200415-0.10.3-ab3533328c0e-bootloader.bin",
+          "offset": 4096,
+          "size": 25984,
+          "sha256": "6cb062b021ecde36443698df7c73460ca9945b15ce14b74338d671488bc702ff"
+        },
+        {
+          "path": "releases/ab3533328c0e44e8850dbeaf913a854b46ccb552/spurenleser-lilygo_t_sim7000g_20200415-0.10.3-ab3533328c0e-partition-table.bin",
+          "offset": 32768,
+          "size": 3072,
+          "sha256": "011c7b20a6a6825b175aa927efb245e8e25baeb4353e8d0a179da9598adf4578"
+        },
+        {
+          "path": "releases/ab3533328c0e44e8850dbeaf913a854b46ccb552/spurenleser-lilygo_t_sim7000g_20200415-0.10.3-ab3533328c0e-app.bin",
+          "offset": 65536,
+          "size": 1158528,
+          "sha256": "c310909a9d37dee0b0159b3ccd7386228349b2c8edcb85b9ad35c9f5f501c3e5"
+        },
+        {
+          "path": "releases/ab3533328c0e44e8850dbeaf913a854b46ccb552/spurenleser-lilygo_t_sim7000g_20200415-0.10.3-ab3533328c0e-otadata.bin",
+          "offset": 5308416,
+          "size": 8192,
+          "sha256": "7d2c7ac4888bfd75cd5f56e8d61f69595121183afc81556c876732fd3782c62f"
+        }
+      ]
+    }
+  ]
+}
