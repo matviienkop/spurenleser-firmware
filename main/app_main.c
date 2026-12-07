@@ -59,6 +59,13 @@ static void sms_command(const char *phone,const char *command,char *reply,unsign
 static void poll_sms(void)
 {
     modem_sms_poll(sms_command);
+    if(time(NULL)<1735689600) {
+        time_t network_time;
+        if(modem_read_time(&network_time)) {
+            struct timeval wall={.tv_sec=network_time};
+            if(settimeofday(&wall,NULL)==0)ESP_LOGI("clock","Initial UTC time obtained from modem clock");
+        }
+    }
     bool sim,sms,registered;
     modem_state(&sim,&sms,&registered);
     runtime_modem_state(sim,sms,registered);

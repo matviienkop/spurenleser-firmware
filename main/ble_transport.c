@@ -17,6 +17,8 @@
 static const ble_uuid128_t service_uuid=BLE_UUID128_INIT(0x01,0x00,0x7c,0x32,0xc0,0x91,0x46,0x99,0xa9,0x4a,0x32,0x93,0x00,0x00,0x71,0x7d);
 static const ble_uuid128_t command_uuid=BLE_UUID128_INIT(0x01,0x00,0x7c,0x32,0xc0,0x91,0x46,0x99,0xa9,0x4a,0x32,0x93,0x01,0x00,0x71,0x7d);
 static const ble_uuid128_t response_uuid=BLE_UUID128_INIT(0x01,0x00,0x7c,0x32,0xc0,0x91,0x46,0x99,0xa9,0x4a,0x32,0x93,0x02,0x00,0x71,0x7d);
+static const char device_name[]="Spurenleser";
+_Static_assert(sizeof(device_name)-1+2<=BLE_HS_ADV_MAX_SZ,"BLE name must fit in the scan response");
 static uint8_t address_type;
 static uint16_t connection=BLE_HS_CONN_HANDLE_NONE;
 static bool active;
@@ -36,7 +38,7 @@ static void advertise(void)
     fields.uuids128=(ble_uuid128_t *)&service_uuid;fields.num_uuids128=1;fields.uuids128_is_complete=1;
     if(ble_gap_adv_set_fields(&fields)) return;
     struct ble_hs_adv_fields scan={0};
-    scan.name=(const uint8_t *)"Spurtrak";scan.name_len=8;scan.name_is_complete=1;
+    scan.name=(const uint8_t *)device_name;scan.name_len=sizeof(device_name)-1;scan.name_is_complete=1;
     if(ble_gap_adv_rsp_set_fields(&scan)) return;
     struct ble_gap_adv_params params={.conn_mode=BLE_GAP_CONN_MODE_UND,.disc_mode=BLE_GAP_DISC_MODE_GEN};
     ble_gap_adv_start(address_type,NULL,BLE_HS_FOREVER,&params,event,NULL);
@@ -142,7 +144,7 @@ esp_err_t tracker_ble_start(void)
     ble_hs_cfg.sm_their_key_dist=BLE_SM_PAIR_KEY_DIST_ENC|BLE_SM_PAIR_KEY_DIST_ID;
     ble_hs_cfg.store_status_cb=ble_store_util_status_rr;
     ble_svc_gap_init();ble_svc_gatt_init();
-    ble_svc_gap_device_name_set("Spurtrak");
+    ble_svc_gap_device_name_set(device_name);
     if(ble_gatts_count_cfg(services) || ble_gatts_add_svcs(services)) return ESP_FAIL;
     ble_store_config_init();
     nimble_port_freertos_init(host_task);

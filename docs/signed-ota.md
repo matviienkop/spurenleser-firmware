@@ -1,23 +1,28 @@
 # Signed OTA updates
 
-Firmware 0.9.0 checks for updates over the existing cellular HTTPS connection.
+Firmware 0.10.3 checks for updates and downloads images over the existing
+cellular HTTPS connection. LTE-M or NB-IoT is preferred, with GSM fallback.
+An HTTPS transport failure triggers at most one GSM exchange retry. A partial
+image is aborted and downloaded again from the beginning after a new manifest
+check. Signature, compatibility, size, hash and power failures do not trigger
+this network retry. The modem returns to GSM after completion or failure.
 It requires external power or a fresh battery estimate strictly above 70%.
 Power is checked again during download. The tracker finishes or aborts the
 OTA operation before it can enter deep sleep.
 
 ## Image compatibility and signatures
 
-| Field | Firmware 0.9.0 |
+| Field | Firmware 0.10.3 |
 | --- | --- |
 | Board | `lilygo_t_sim7000g_20200415` |
 | Chip | `esp32` |
 | Partition layout | `tracker_ota_v1` |
 | ESP-IDF project | `spurtrak_tsim7000g_20200415` |
-| Release number | `900` |
+| Release number | `1003` |
 
 Keep the CMake project version and `main/firmware_identity.h` aligned when
 building a new release. Each hardware target needs its own identity and a
-matching board catalog entry. See the [backend publishing guide](https://github.com/matviienkop/spurtrak-backend/blob/main/firmware/README.md).
+matching board catalog entry. See the [backend publishing guide](https://github.com/matviienkop/spurenleser-backend/blob/main/firmware/README.md).
 
 The server manifest supplies these signing fields.
 
@@ -60,7 +65,8 @@ Back up existing flash before writing an installed tracker. Pre-OTA devices
 need the matching bootloader, partition table, factory application and initial
 OTA selection data over USB. Preserve NVS and the telemetry partition.
 
-The trust bootstrap from 0.8.0 to 0.9.0 also uses USB. Version 0.8.0
+The trust bootstrap from unsigned 0.8.0 to signed 0.9.0 or later also uses USB.
+Version 0.8.0
 does not enforce signatures. Check the running partition first because
 writing only the factory slot leaves a selected OTA slot active. Use the
 existing layout and preserve NVS and journal data. Verify the running release

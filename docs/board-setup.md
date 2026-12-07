@@ -3,8 +3,10 @@
 ## Hardware
 
 Use a LILYGO T-SIM7000G PCB 20200415 with an ESP32-WROVER-E and 16 MiB flash.
-Connect the cellular and GNSS antennas and use a SIM with 2G SMS and packet data
-service. Disable the SIM PIN in a phone first. The firmware does not enter a
+Connect the cellular and GNSS antennas and use a SIM with supported packet data service. Firmware 0.10.3 enables
+GSM between exchanges and prefers LTE-M or NB-IoT for server data, with GSM fallback.
+LTE access depends on the SIM and operator.
+LilyGO lists SMS support as GSM-only. Disable the SIM PIN in a phone first. The firmware does not enter a
 SIM PIN. Check coverage, roaming and the carrier APN before field use.
 
 | Function | Connection |
@@ -54,7 +56,7 @@ credentials and the telemetry partition.
 The backend registers each tracker by the ESP32 Wi-Fi station MAC rendered as
 12 lowercase hex digits. Obtain the device's private JSON through the backend
 `tracker-admin` workflow. Keep the JSON outside this workspace with mode 0600.
-See the [backend provisioning instructions](https://github.com/matviienkop/spurtrak-backend).
+See the [backend provisioning instructions](https://github.com/matviienkop/spurenleser-backend).
 
 ```sh
 python3 tools/prepare_cloud_nvs.py /path/outside/workspace/tracker.json
@@ -81,7 +83,7 @@ can read the SIM's subscriber number when the modem provides it through
 ## Hardware checks
 
 1. Monitor the USB console with `idf.py -p PORT monitor`. Check modem
-   detection, SIM readiness, GSM registration, BLE advertising and storage.
+   detection, SIM readiness, serving radio and packet registration, BLE advertising and storage.
 2. Commission over BLE, reconnect and verify owner settings after a restart.
    Check authorized `STATUS` and `LOC` over SMS plus owner control of Bluetooth.
 3. Acquire an outdoor GNSS fix and confirm that the backend receives the

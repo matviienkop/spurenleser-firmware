@@ -3,8 +3,8 @@
 #define TRACKER_CHIP "esp32"
 #define TRACKER_LAYOUT_ID "tracker_ota_v1"
 #define TRACKER_PROJECT_NAME "spurtrak_tsim7000g_20200415"
-#define TRACKER_FIRMWARE_VERSION "0.9.0"
-#define TRACKER_FIRMWARE_RELEASE 900
+#define TRACKER_FIRMWARE_VERSION "0.10.3"
+#define TRACKER_FIRMWARE_RELEASE 1003
 
 #include <stdint.h>
 typedef struct {

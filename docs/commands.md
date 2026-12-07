@@ -75,7 +75,10 @@ in place.
 
 ## SMS transport and console logs
 
-The modem uses GSM/2G and polls SIM-stored messages in PDU mode while the
+LilyGO documents SMS support on this modem as GSM/2G-only. Firmware 0.10.3
+keeps GSM between exchanges and prefers LTE-M or NB-IoT for data. Incoming SMS
+may wait at the carrier until the exchange ends and GSM registration returns.
+The modem polls SIM-stored messages in PDU mode while the
 tracker is awake and the modem is available. Incoming commands must fit one
 message. A GSM7 SMS carries up to 160 basic characters. A UCS2 SMS carries
 up to 70 characters and its command text must still be ASCII. The parser

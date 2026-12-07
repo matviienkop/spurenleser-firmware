@@ -1,13 +1,23 @@
-# Spurtrak tracker firmware
+# Spurenleser tracker firmware
 
-Spurtrak records GNSS positions, battery readings and modem diagnostics on a
+Spurenleser records GNSS positions, battery readings and modem diagnostics on a
 LILYGO T-SIM7000G. The tracker writes events to microSD or internal flash and
-uploads them to the Spurtrak backend over cellular HTTPS. The Android app
+uploads them to the Spurenleser backend over cellular HTTPS. The Android app
 commissions the tracker over Bluetooth. Authorized users can also query and
 configure it by SMS.
 
 The supported board is PCB revision 20200415 with an ESP32-WROVER-E and 16 MiB
-flash. Firmware 0.9.0 uses ESP-IDF v6.1.1 and requires signed OTA images.
+flash. Firmware 0.10.3 keeps GSM selected for SMS between exchanges. It prefers
+LTE-M or NB-IoT for telemetry, commands and OTA. GSM is the fallback when LTE
+registration is unavailable or roaming is disallowed. Connection or HTTPS
+transport failures trigger one further exchange over GSM. Explicit HTTP
+errors, invalid acknowledgements and storage failures do not trigger this retry.
+The modem returns to GSM after the exchange. See
+[network selection and validation](docs/runtime.md#cellular-network-selection).
+
+The ESP-IDF project name `spurtrak_tsim7000g_20200415`, OTA signing key ID
+`spurtrak-ota-p256-v1` and BLE claim domain `spurtrak-claim` remain in use for
+compatibility with existing devices and firmware releases.
 
 ## Build and test
 
@@ -38,7 +48,8 @@ firmware before writing flash.
 
 ## Related repositories
 
-- [Spurtrak project](https://github.com/matviienkop/spurtrak) covers the system and board hardware.
-- [Spurtrak Android client](https://github.com/matviienkop/spurtrak-android-client) handles setup and device management.
-- [Spurtrak backend](https://github.com/matviienkop/spurtrak-backend) handles device accounts, telemetry, remote commands and firmware releases.
+- [Spurenleser website](https://matviienkop.github.io/spurenleser/) describes the system.
+- [Spurenleser project](https://github.com/matviienkop/spurenleser) covers the system and board hardware.
+- [Spurenleser Android client](https://github.com/matviienkop/spurenleser-android-client) handles setup and device management.
+- [Spurenleser backend](https://github.com/matviienkop/spurenleser-backend) handles device accounts, telemetry, remote commands and firmware releases.
 - [Project board](https://github.com/users/matviienkop/projects/2) tracks work across repositories.

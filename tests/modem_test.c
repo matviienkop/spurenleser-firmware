@@ -1,13 +1,24 @@
 #include "modem.h"
+#include "runtime.h"
+#include "cellular.h"
 #include "driver/uart.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+static int cnmp=38,cmnb=1,last_dial_mode;
+static unsigned network_writes,dials;
+static const char *eps_reply="\r\n+CEREG: 0,0\r\nOK\r\n";
+static const char *gprs_reply="\r\n+CGREG: 0,1\r\nOK\r\n";
+static bool fail_network_mode,fail_apn,fail_dial,late_dial;
+static const char *clock_reply="\r\n+CCLK: \"26/12/07,13:00:00+04\"\r\nOK\r\n";
+static const char *gsm_radio="\r\n+CPSI: GSM,Online,001-01,private-cell-info\r\nOK\r\n";
+static const char *lte_radio="\r\n+CPSI: LTE CAT-M1,Online,001-01,private-cell-info\r\nOK\r\n";
+tracker_config_t runtime_config(void) {tracker_config_t config={0};strcpy(config.apn,"test.apn");return config;}
 static bool persist_sms=true;static unsigned stored_sms;
 bool modem_store_sms(const char *pdu){stored_sms++;return persist_sms && pdu && *pdu;}
-static char logs[16384];
+static char logs[65536];
 static char sim_number[17];
 void runtime_sim_number(const char *number) {snprintf(sim_number,sizeof(sim_number),"%s",number);}
 
@@ -19,7 +30,7 @@ void test_log(const char *tag,const char *format,...)
 }
 static char queue[8192],outgoing[512],command[512];
 static size_t read_at,write_at,command_at;
-static int64_t now;
+static int64_t now,dial_connect_at;
 static bool installed,deleted,submit,fail_send;
 static const char *expected="STATUS";
 static const char *reply_override;
@@ -52,7 +63,28 @@ esp_err_t uart_set_pin(int port,int tx,int rx,int rts,int cts){(void)port;(void)
 static void execute(void)
 {
     if(!strcmp(command,"AT")) {probes++;if(data_mode || baud!=115200) return;}
-    if(!strcmp(command,"AT+CPIN?"))feed("\r\n+CPIN: READY\r\nOK\r\n");
+    if(!strcmp(command,"AT+CNMP?")){char text[48];snprintf(text,sizeof(text),"\r\n+CNMP: %d\r\nOK\r\n",cnmp);feed(text);}
+    else if(!strcmp(command,"AT+CMNB?")){char text[48];snprintf(text,sizeof(text),"\r\n+CMNB: %d\r\nOK\r\n",cmnb);feed(text);}
+    else if(!strcmp(command,"AT+CNMP=13") || !strcmp(command,"AT+CNMP=38")) {
+        assert(!data_mode);
+        network_writes++;
+        if(fail_network_mode)feed("\r\nERROR\r\n");
+        else {cnmp=atoi(command+8);feed("\r\nOK\r\n");}
+    }
+    else if(!strcmp(command,"AT+CMNB=3")){network_writes++;cmnb=3;feed("\r\nOK\r\n");}
+    else if(!strncmp(command,"AT+CNMP=",8))assert(!"Unexpected network mode");
+    else if(!strcmp(command,"AT+CEREG?"))feed(eps_reply);
+    else if(!strcmp(command,"AT+CGREG?"))feed(gprs_reply);
+    else if(!strcmp(command,"AT+CCLK?"))feed(clock_reply);
+    else if(!strcmp(command,"AT+CPSI?"))feed(cnmp==38?lte_radio:gsm_radio);
+    else if(!strncmp(command,"AT+CGDCONT=",11) && fail_apn)feed("\r\nERROR\r\n");
+    else if(!strcmp(command,"ATD*99***1#")){
+        dials++;last_dial_mode=cnmp;
+        if(fail_dial)feed("\r\nNO CARRIER\r\n");
+        else if(late_dial)dial_connect_at=now+30500000;
+        else {data_mode=true;feed("\r\nCONNECT\r\n");}
+    }
+    else if(!strcmp(command,"AT+CPIN?"))feed("\r\n+CPIN: READY\r\nOK\r\n");
     else if(!strcmp(command,"AT+CNUM"))feed("\r\n+CNUM: \"\",\"12025550123\",145\r\nOK\r\n");
     else if(!strcmp(command,"AT+CPOWD=1"))feed("\r\nNORMAL POWER DOWN\r\n");
     else if(!strcmp(command,"AT+CREG?"))feed("\r\n+CREG: 0,1\r\nOK\r\n");
@@ -80,6 +112,9 @@ int uart_write_bytes(int port,const void *data,size_t size)
 int uart_read_bytes(int port,void *data,uint32_t size,uint32_t timeout)
 {
     (void)port;now+=1000;
+    if(dial_connect_at && now>=dial_connect_at) {
+        dial_connect_at=0;data_mode=true;feed("\r\nCONNECT\r\n");
+    }
     size_t n=write_at-read_at;if(n>7)n=7;if(n>size)n=size;
     if(!n)now+=(int64_t)timeout*1000;
     memcpy(data,queue+read_at,n);read_at+=n;return (int)n;
@@ -93,6 +128,7 @@ int main(void)
 {
     assert(modem_start()==ESP_OK);assert(probes==3);
     assert(!data_mode && dtr_hangups==1 && power_pulses==0);
+    assert(cnmp==13 && cmnb==3 && network_writes==2);
     tracker_fix_t fix;assert(modem_read_fix(&fix));assert(fix.latitude==52 && fix.longitude==21);
     assert(fix.hdop==-1);
     gnss_override="\r\n+CGNSINF: 1,1,20261202120030.000,52.000100,21.000000,90.0,4.0,0.0,1,,1.2,1.8,1.4,,12,8,,,,,\r\nOK\r\n";
@@ -140,7 +176,94 @@ int main(void)
     assert(modem_recover(1));modem_save_sleep(&retained,0);assert(retained.sent==before && retained.delete_pending==0);
     assert(modem_recover(2));modem_save_sleep(&retained,0);assert(retained.sent==before && retained.delete_pending==0);
     assert(!modem_recover(3));
+    assert(network_writes==2);
+    assert(strstr(logs,"Radio=GSM state=Online") && !strstr(logs,"private-cell-info"));
+    modem_sms_poll(handle);
+    setenv("TZ","UTC0",1);tzset();
+    time_t network_time;assert(modem_read_time(&network_time));
+    struct tm expected_time={.tm_year=126,.tm_mon=11,.tm_mday=7,.tm_hour=12};
+    assert(network_time==mktime(&expected_time));
+    clock_reply="\r\n+CCLK: \"26/12/07,07:00:00-20\"\r\nOK\r\n";
+    assert(modem_read_time(&network_time) && network_time==mktime(&expected_time));
+    const char *bad_clocks[]={"24/12/07,13:00:00+04","26/02/30,13:00:00+04","26/12/07,24:00:00+04","26/12/07,13:00:00+99","26/12/07,13:00:00","26/12/07,13:00:00x04"};
+    char invalid_clock[100];
+    for(unsigned i=0;i<sizeof(bad_clocks)/sizeof(bad_clocks[0]);i++) {
+        snprintf(invalid_clock,sizeof(invalid_clock),"\r\n+CCLK: \"%s\"\r\nOK\r\n",bad_clocks[i]);
+        clock_reply=invalid_clock;assert(!modem_read_time(&network_time));
+    }
+    clock_reply="\r\n+CCLK: \"26/12/07,13:00:00+04\"junk\r\nOK\r\n";
+    assert(!modem_read_time(&network_time));
+    clock_reply="\r\n+CCLK: \"26/12/07,13:00:00+04\r\nOK\r\n";
+    assert(!modem_read_time(&network_time));
+    tracker_config_t config=runtime_config();
+    unsigned initial_network_writes=network_writes;
+    assert(modem_data_begin(&config,false) && last_dial_mode==13 && cnmp==13);
+    modem_data_end();assert(cnmp==13 && network_writes==initial_network_writes);
+
+    gprs_reply="\r\n+CGREG: 0,5\r\nOK\r\n";
+    unsigned previous_dials=dials;
+    assert(!modem_data_begin(&config,false) && dials==previous_dials);
+    assert(cnmp==13 && network_writes==initial_network_writes);
+    config.roaming=true;
+    assert(modem_data_begin(&config,false) && last_dial_mode==13);
+    modem_data_end();assert(cnmp==13 && network_writes==initial_network_writes);
+    config.roaming=false;
+
+    eps_reply="\r\n+CEREG: 0,1\r\nOK\r\n";
+    assert(modem_data_begin(&config,true) && last_dial_mode==38 && cnmp==38);
+    modem_data_end();assert(cnmp==13 && !data_mode);
+
+    eps_reply="\r\n+CEREG: 5\r\n+CEREG: 2,5,\"ABCD\",\"12345678\",7\r\nOK\r\n";
+    gprs_reply="\r\n+CGREG: 0,1\r\nOK\r\n";
+    assert(modem_data_begin(&config,true) && last_dial_mode==13);
+    modem_data_end();assert(cnmp==13);
+    config.roaming=true;
+    assert(modem_data_begin(&config,true) && last_dial_mode==38);
+    modem_data_end();assert(cnmp==13);
+
+    config.roaming=false;
+    lte_radio="\r\n+CPSI: NO SERVICE,Online\r\nOK\r\n";
+    int64_t started=now;
+    assert(modem_data_begin(&config,true) && last_dial_mode==13);
+    assert(now-started>=45000000 && now-started<55000000);
+    modem_data_end();assert(cnmp==13);
+
+    gprs_reply="\r\n+CGREG: 0,5\r\nOK\r\n";
+    previous_dials=dials;
+    assert(!modem_data_begin(&config,true) && dials==previous_dials && cnmp==13);
+    config.roaming=true;
+    assert(modem_data_begin(&config,true) && last_dial_mode==13);
+    modem_data_end();assert(cnmp==13);
+
+    config.roaming=false;
+    lte_radio="\r\n+CPSI: LTE NB-IOT,Online,001-01,private-cell-info\r\nOK\r\n";
+    gprs_reply="\r\n+CGREG: 0,3\r\nOK\r\n";
+    eps_reply="\r\n+CEREG: 1\r\nOK\r\n";
+    previous_dials=dials;
+    assert(!modem_data_begin(&config,true) && dials==previous_dials && cnmp==13);
+    eps_reply="\r\n+CEREG: 0,6\r\nOK\r\n";
+    assert(!modem_data_begin(&config,true) && dials==previous_dials && cnmp==13);
+    eps_reply="\r\nERROR\r\n";
+    assert(!modem_data_begin(&config,true) && dials==previous_dials && cnmp==13);
+    eps_reply="\r\n+CEREG: 0,1\r\nOK\r\n";
+    assert(modem_data_begin(&config,true) && last_dial_mode==38);
+    modem_data_end();assert(cnmp==13);
+
+    fail_dial=true;
+    assert(!modem_data_begin(&config,true) && cnmp==13 && !data_mode);
+    fail_dial=false;
+    late_dial=true;
+    assert(!modem_data_begin(&config,true) && cnmp==13 && !data_mode && !dial_connect_at);
+    late_dial=false;
+    fail_apn=true;assert(modem_start()==ESP_OK);modem_sms_poll(handle);
+    unsigned previous_network_writes=network_writes;
+    assert(!modem_data_begin(&config,true) && cnmp==13 && network_writes==previous_network_writes);
+    fail_apn=false;
+    cnmp=38;fail_network_mode=true;
+    assert(modem_start()==ESP_FAIL);
+    fail_network_mode=false;assert(modem_start()==ESP_OK && cnmp==13);
+
     fail_delete=false;
     assert(modem_power_off());modem_state(&sim,&sms,&registered);assert(!sim && !sms && !registered);
-    puts("PASS: fragmented UART, diagnostics, staged recovery, SMS retention, GNSS");
+    puts("PASS: fragmented UART, diagnostics, staged recovery, SMS retention, GNSS, modem clock, LTE and GSM data policy");
 }
